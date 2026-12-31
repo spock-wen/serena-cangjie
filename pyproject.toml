@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "serena-cangjie"
+version = "0.1.0"
+description = "External Serena/SolidLSP adapter for the Cangjie programming language (.cj)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "spock-wen", email = "wenspock@gmail.com" },
+]
+keywords = ["serena", "solidlsp", "cangjie", "lsp", "cjls"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+    "serena-agent>=2.1.0,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+]
+
+[project.entry-points."solidlsp.language_server_registration"]
+cangjie = "serena_cangjie:register"
+
+[project.scripts]
+serena-cangjie = "serena_cangjie.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/serena_cangjie"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: requires a real Cangjie SDK LSPServer binary",
+]

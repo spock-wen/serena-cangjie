@@ -1,0 +1,151 @@
+"""cjls fallback backend adapter (aligned with Serena PR #2311 protocol semantics)."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from typing import TYPE_CHECKING, Any
+
+from solidlsp.dependency_provider import (
+    LanguageServerDependencyProvider,
+    LanguageServerDependencyProviderSinglePath,
+)
+from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+
+from .detect import ResolvedBackend
+
+if TYPE_CHECKING:
+    from solidlsp import SolidLanguageServer
+
+log = logging.getLogger("serena_cangjie.cjls")
+
+CJLS_LOAD_TOKEN_PREFIX = "cjls/load/"
+DEFAULT_LOAD_TIMEOUT = 180.0
+
+
+def resolve_load_timeout(request_timeout: float | None, default: float = DEFAULT_LOAD_TIMEOUT) -> float:
+    """Align initial cjls load wait timeout with SolidLanguageServer.create(timeout=...)."""
+    if request_timeout is None:
+        return default
+    return min(float(request_timeout), default)
+
+
+class CjlsBackend:
+    """Backend strategy wrapping community cjls (ide4cj/cjls)."""
+
+    kind = "cjls"
+    language_id = "cangjie"
+    supports_pull_diagnostics = False
+
+    def __init__(self, ls: SolidLanguageServer, resolved: ResolvedBackend) -> None:
+        self._ls = ls
+        self._resolved = resolved
+        self._loaded = threading.Event()
+
+    def is_ignored_dirname(self, dirname: str) -> bool:
+        return dirname == "target"
+
+    def create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        resolved = self._resolved
+        ls = self._ls
+
+        class _Provider(LanguageServerDependencyProviderSinglePath):
+            def _get_custom_base_command(self) -> list[str] | None:
+                base_command = self._custom_settings.get("ls_base_cmd", None)
+                if base_command is not None and isinstance(base_command, list):
+                    return base_command
+                return [resolved.executable]
+
+            def _get_or_install_core_dependency(self) -> str:
+                return resolved.executable
+
+            def _create_launch_command(self, core_path: str) -> list[str]:
+                return [core_path]
+
+        return _Provider(ls.custom_settings, ls._ls_resources_dir)
+
+    def create_process_launch_info(self) -> ProcessLaunchInfo:
+        cmd = self._ls._get_dependency_provider().create_launch_command()
+        return ProcessLaunchInfo(cmd=cmd, cwd=self._ls.repository_root_path, env={})
+
+    def create_base_initialize_params(self) -> dict[str, Any]:
+        init_opts: dict[str, Any] = {}
+        if not self._ls.config.is_project_trusted:
+            init_opts["macroExpansion"] = False
+        return {
+            "capabilities": {
+                "textDocument": {
+                    "synchronization": {"didSave": True},
+                    "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
+                    "definition": {"linkSupport": False},
+                    "references": {},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                },
+                "workspace": {
+                    "workspaceFolders": True,
+                },
+                "window": {
+                    "workDoneProgress": True,
+                },
+            },
+            "initializationOptions": init_opts,
+        }
+
+    def finalize_initialize_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        # DefaultInitializeParamsBuilder merges user initializationOptions on top of base options.
+        # Re-enforce macroExpansion=False for untrusted projects so custom settings cannot re-enable it.
+        if not self._ls.config.is_project_trusted:
+            init_opts = params.setdefault("initializationOptions", {})
+            if isinstance(init_opts, dict):
+                if init_opts.get("macroExpansion") is True:
+                    log.warning(
+                        "Overriding initializationOptions.macroExpansion=True to False because project is untrusted."
+                    )
+                init_opts["macroExpansion"] = False
+        return params
+
+    def start_server(self) -> None:
+        server = self._ls.server
+
+        def _noop(_params: Any) -> None:
+            return None
+
+        def _on_log_message(msg: Any) -> None:
+            log.info("cjls logMessage: %s", msg)
+
+        def _on_progress(params: Any) -> None:
+            if not isinstance(params, dict):
+                return
+            token = params.get("token")
+            value = params.get("value")
+            if (
+                isinstance(token, str)
+                and token.startswith(CJLS_LOAD_TOKEN_PREFIX)
+                and isinstance(value, dict)
+                and value.get("kind") == "end"
+            ):
+                log.info("cjls workspace load finished (token=%s)", token)
+                self._loaded.set()
+
+        server.on_request("client/registerCapability", _noop)
+        server.on_request("window/workDoneProgress/create", _noop)
+        server.on_notification("window/workDoneProgress/create", _noop)
+        server.on_notification("window/logMessage", _on_log_message)
+        server.on_notification("window/showMessage", _on_log_message)
+        server.on_notification("textDocument/publishDiagnostics", _noop)
+        server.on_notification("cjls/binarySourceRoots", _noop)
+        server.on_notification("$/progress", _on_progress)
+
+        log.info("Starting cjls language server: %s", self._resolved.executable)
+        server.start()
+        init_params = self._ls._create_initialize_params()
+        init_response = server.send.initialize(init_params)
+        capabilities = init_response.get("capabilities", {}) if isinstance(init_response, dict) else {}
+        log.info("cjls capabilities: %s", sorted(capabilities.keys()))
+        server.notify.initialized({})
+
+        load_timeout = resolve_load_timeout(getattr(server, "_request_timeout", None))
+        if not self._loaded.wait(timeout=load_timeout):
+            raise TimeoutError(
+                f"Timed out after {load_timeout:.2f}s waiting for cjls $/progress '{CJLS_LOAD_TOKEN_PREFIX}*' end notification."
+            )

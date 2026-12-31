@@ -1,0 +1,108 @@
+"""External Serena/SolidLSP adapter for Cangjie (.cj)."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from overrides import override
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.ls import SolidLanguageServer
+from solidlsp.ls_config import (
+    ExternalLanguageServerId,
+    FilenameMatcher,
+    LanguageServerConfig,
+    LanguageServerRegistry,
+)
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeParams
+from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+from solidlsp.settings import SolidLSPSettings
+
+from .cjls import CjlsBackend
+from .detect import resolve_backend
+from .lspserver import OfficialLspServerBackend
+
+__version__ = "0.1.0"
+__all__ = ["CANGJIE_LS_ID", "CangjieLanguageServer", "__version__", "register"]
+
+log = logging.getLogger("serena_cangjie")
+
+
+class CangjieLanguageServer(SolidLanguageServer):
+    """Dual-backend SolidLSP adapter preferring official LSPServer with cjls fallback."""
+
+    def __init__(
+        self,
+        config: LanguageServerConfig,
+        repository_root_path: str,
+        solidlsp_settings: SolidLSPSettings,
+    ) -> None:
+        custom_settings = solidlsp_settings.get_ls_specific_settings(config.ls_id)
+        backend_pref = str(custom_settings.get("backend", "auto"))
+        ls_path = custom_settings.get("ls_path", None)
+        resolved = resolve_backend(backend=backend_pref, ls_path=ls_path)
+
+        # SolidLanguageServer.__init__ triggers _create_process_launch_info() immediately,
+        # so bind config and backend strategy before calling super().__init__.
+        self.config = config
+        self._resolved_backend = resolved
+        if resolved.kind == "lspserver":
+            self._backend: OfficialLspServerBackend | CjlsBackend = OfficialLspServerBackend(self, resolved)
+        else:
+            self._backend = CjlsBackend(self, resolved)
+
+        super().__init__(
+            config=config,
+            repository_root_path=repository_root_path,
+            process_launch_info=None,
+            language_id=self._backend.language_id,
+            solidlsp_settings=solidlsp_settings,
+        )
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self._backend.create_dependency_provider()
+
+    @override
+    def _create_process_launch_info(self) -> ProcessLaunchInfo:
+        return self._backend.create_process_launch_info()
+
+    @override
+    def _supports_pull_diagnostics(self) -> bool:
+        return self._backend.supports_pull_diagnostics
+
+    @override
+    def is_ignored_dirname(self, dirname: str) -> bool:
+        return super().is_ignored_dirname(dirname) or self._backend.is_ignored_dirname(dirname)
+
+    @override
+    def _create_base_initialize_params(self) -> dict[str, Any]:
+        return self._backend.create_base_initialize_params()
+
+    @override
+    def _create_initialize_params(self) -> InitializeParams:
+        params = super()._create_initialize_params()
+        return self._backend.finalize_initialize_params(params)  # type: ignore[return-value]
+
+    @override
+    def _start_server(self) -> None:
+        self._backend.start_server()
+
+
+CANGJIE_LS_ID = ExternalLanguageServerId(
+    key="cangjie",
+    matcher=FilenameMatcher(".cj"),
+    implementation=CangjieLanguageServer,
+    priority=2,
+)
+
+
+def register() -> None:
+    """Idempotently register the Cangjie language server with SolidLSP."""
+    registry = LanguageServerRegistry.get_instance()
+    try:
+        registry.register(CANGJIE_LS_ID)
+    except ValueError as exc:
+        if "already registered" not in str(exc):
+            raise
+        log.debug("Language server 'cangjie' is already registered; skipping.")
