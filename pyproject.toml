@@ -26,11 +26,10 @@ dependencies = [
     "overrides>=7.7,<8",
 ]
 
-# TODO: Uncomment and replace placeholder URLs once the public repository is created.
-# [project.urls]
-# Homepage = "https://github.com/<owner>/serena-cangjie"
-# Repository = "https://github.com/<owner>/serena-cangjie"
-# Issues = "https://github.com/<owner>/serena-cangjie/issues"
+[project.urls]
+Homepage = "https://github.com/spock-wen/serena-cangjie"
+Repository = "https://github.com/spock-wen/serena-cangjie"
+Issues = "https://github.com/spock-wen/serena-cangjie/issues"
 
 [project.optional-dependencies]
 dev = [

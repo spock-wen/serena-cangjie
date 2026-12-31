@@ -14,7 +14,7 @@ Installs alongside `serena-agent>=2.1.0,<3` and auto-registers `cangjie` through
 > **Official `LSPServer` has no disable-macro switch.**
 > `CompilerCangjieProject.cpp:186` hardcodes `enableMacroInLSP = true`. Macro expansion executes code from the analyzed project/dependencies.
 >
-> **Untrusted fail-closed default:** When `is_project_trusted` is `false` and `backend` is `"auto"` (or `null`), `serena-cangjie` **refuses to auto-select official `LSPServer`**. It selects `cjls` if installed, otherwise fails closed with an error explaining how to install `cjls` or explicitly opt in via `backend: "lspserver"`. On untrusted projects, `cjls` sanitizes `initializationOptions` and forces `macroExpansion = false` (including stripping case/underscore variants and replacing `None`/non-dict values).
+> **Untrusted fail-closed default:** When `is_project_trusted` is `false` and `backend` is `"auto"` (or `null`), `serena-cangjie` **refuses to auto-select official `LSPServer`**. It selects `cjls` if installed, otherwise fails closed with an error explaining how to install `cjls` or explicitly opt in via `backend: "lspserver"`. On untrusted projects, `cjls` sanitizes `initializationOptions` and forces `macroExpansion = false` (including stripping case/underscore/hyphen variants and replacing `None`/non-dict values).
 
 ## Requirements
 
