@@ -97,7 +97,7 @@ class CjlsBackend:
 
     def finalize_initialize_params(self, params: dict[str, Any]) -> dict[str, Any]:
         # DefaultInitializeParamsBuilder merges user initializationOptions on top of base options.
-        # Fail-closed on untrusted projects: sanitize None/non-dict values and all case/underscore variants.
+        # Fail-closed on untrusted projects: sanitize None/non-dict values and all case/underscore/hyphen variants.
         if not self._ls.config.is_project_trusted:
             init_opts = params.get("initializationOptions")
             if init_opts is None:
@@ -111,7 +111,7 @@ class CjlsBackend:
                 params["initializationOptions"] = {"macroExpansion": False}
                 return params
             for key in list(init_opts.keys()):
-                if isinstance(key, str) and key.lower().replace("_", "") == "macroexpansion":
+                if isinstance(key, str) and key.lower().replace("_", "").replace("-", "") == "macroexpansion":
                     val = init_opts.pop(key)
                     if bool(val):
                         log.warning(

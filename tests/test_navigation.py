@@ -267,6 +267,7 @@ def test_lspserver_warns_on_untrusted_project_with_explicit_backend(
         ({"macroExpansion": True, "other": 1}, {"macroExpansion": False, "other": 1}, True),
         ({"macro_expansion": 1, "other": 2}, {"macroExpansion": False, "other": 2}, True),
         ({"MACROEXPANSION": "true"}, {"macroExpansion": False}, True),
+        ({"MACRO-EXPANSION": True, "other": 3}, {"macroExpansion": False, "other": 3}, True),
         ({"MacroExpansion": False, "macro_Expansion": 0}, {"macroExpansion": False}, False),
     ],
 )
