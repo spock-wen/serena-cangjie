@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import stat
+import subprocess
+import sys
 import threading
 import time
+import types
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -35,59 +39,75 @@ def _make_fake_sdk(root: Path, *, system: str = "Darwin") -> Path:
     return exe
 
 
-def test_build_lspserver_env_injects_platform_library_paths(tmp_path: Path) -> None:
+def test_build_lspserver_env_injects_platform_library_paths_without_dyld_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     from serena_cangjie.detect import build_lspserver_env
 
-    # Darwin
+    real_home = tmp_path / "real-home"
+    fake_pwd = types.SimpleNamespace(getpwuid=lambda _uid: types.SimpleNamespace(pw_dir=str(real_home)))
+    monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+
+    # Darwin: matches envsetup.sh — DYLD_FALLBACK_LIBRARY_PATH only, no DYLD_LIBRARY_PATH, no invented CANGJIE_PATH
     mac_sdk = tmp_path / "mac" / "cangjie"
     _make_fake_sdk(mac_sdk, system="Darwin")
+    old_sdk = tmp_path / "old"
     mac_env = build_lspserver_env(
         mac_sdk,
-        base_env={"PATH": "/usr/bin", "DYLD_FALLBACK_LIBRARY_PATH": "/existing/fb", "DYLD_LIBRARY_PATH": "/existing/lib"},
+        base_env={
+            "PATH": f"{old_sdk}/bin:/usr/bin",
+            "CANGJIE_HOME": str(old_sdk),
+            "DYLD_FALLBACK_LIBRARY_PATH": "/existing/fb",
+            "DYLD_LIBRARY_PATH": f"{old_sdk}/tools/lib",
+        },
         system="Darwin",
         machine="arm64",
     )
     assert mac_env["CANGJIE_HOME"] == str(mac_sdk)
-    assert mac_env["CANGJIE_PATH"] == str(mac_sdk)
+    assert "CANGJIE_PATH" not in mac_env
     assert str(mac_sdk / "runtime" / "lib" / "darwin_aarch64_cjnative") in mac_env["DYLD_FALLBACK_LIBRARY_PATH"]
     assert str(mac_sdk / "tools" / "lib") in mac_env["DYLD_FALLBACK_LIBRARY_PATH"]
     assert "/existing/fb" in mac_env["DYLD_FALLBACK_LIBRARY_PATH"]
-    assert str(mac_sdk / "runtime" / "lib" / "darwin_aarch64_cjnative") in mac_env["DYLD_LIBRARY_PATH"]
-    assert "/existing/lib" in mac_env["DYLD_LIBRARY_PATH"]
+    # Old-only DYLD_LIBRARY_PATH removed completely (key deleted rather than left as "")
+    assert "DYLD_LIBRARY_PATH" not in mac_env
+    assert f"{old_sdk}/bin" not in mac_env["PATH"]
+    assert str(real_home / ".cjpm" / "bin") in mac_env["PATH"]
 
     # Linux
     linux_sdk = tmp_path / "linux" / "cangjie"
     _make_fake_sdk(linux_sdk, system="Linux")
     linux_env = build_lspserver_env(
         linux_sdk,
-        base_env={"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/opt/lib"},
+        base_env={"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/opt/lib", "CANGJIE_PATH": "/user/cjpath"},
         system="Linux",
         machine="x86_64",
     )
     assert linux_env["CANGJIE_HOME"] == str(linux_sdk)
+    assert linux_env["CANGJIE_PATH"] == "/user/cjpath"
     assert str(linux_sdk / "runtime" / "lib" / "linux_x86_64_cjnative") in linux_env["LD_LIBRARY_PATH"]
     assert str(linux_sdk / "tools" / "lib") in linux_env["LD_LIBRARY_PATH"]
     assert "/opt/lib" in linux_env["LD_LIBRARY_PATH"]
 
-    # Windows
+    # Windows (old SDK stripping uses Windows ';' separator and backslashes)
     win_sdk = tmp_path / "win" / "cangjie"
     _make_fake_sdk(win_sdk, system="Windows")
     win_env = build_lspserver_env(
         win_sdk,
-        base_env={"PATH": r"C:\Windows\System32"},
+        base_env={"CANGJIE_HOME": r"C:\old_cj", "PATH": r"C:\old_cj\bin;C:\Windows\System32"},
         system="Windows",
         machine="AMD64",
     )
     assert win_env["CANGJIE_HOME"] == str(win_sdk)
+    assert r"C:\old_cj\bin" not in win_env["PATH"]
     assert str(win_sdk / "runtime" / "lib" / "windows_x86_64_cjnative") in win_env["PATH"]
     assert str(win_sdk / "tools" / "lib") in win_env["PATH"]
 
 
-def test_lspserver_macos_trampoline_preserves_dyld_and_init_options(tmp_path: Path) -> None:
+def test_lspserver_macos_trampoline_security_stale_env_and_execvp(tmp_path: Path) -> None:
     from serena_cangjie.detect import ResolvedBackend
-    from serena_cangjie.lspserver import build_lspserver_init_options, build_lspserver_launch_spec
+    from serena_cangjie.lspserver import build_lspserver_launch_spec
 
-    sdk = tmp_path / "cangjie"
+    sdk = tmp_path / "sdk with spaces" / "cangjie"
     exe = _make_fake_sdk(sdk, system="Darwin")
     resolved = ResolvedBackend(
         kind="lspserver",
@@ -96,30 +116,130 @@ def test_lspserver_macos_trampoline_preserves_dyld_and_init_options(tmp_path: Pa
         sdk_root=sdk,
         envsetup_path=sdk / "envsetup.sh",
     )
-    cmd, env = build_lspserver_launch_spec(resolved, base_env={"PATH": "/usr/bin"}, system="Darwin", machine="arm64")
+    cmd, env = build_lspserver_launch_spec(
+        resolved,
+        base_env={
+            "PATH": "/usr/bin",
+            "SERENA_CANGJIE_DYLD_FALLBACK_LIBRARY_PATH": "/stale/fb",
+            "SERENA_CANGJIE_DYLD_LIBRARY_PATH": "/stale/lib",
+        },
+        system="Darwin",
+        machine="arm64",
+    )
+    assert cmd[1] == "-P"
     assert "--exec-with-dyld" in cmd
     assert str(exe) in cmd
-    assert "--enable-log=false" in cmd
+    assert cmd.count("--enable-log=false") == 1
     assert "SERENA_CANGJIE_DYLD_FALLBACK_LIBRARY_PATH" in env
-    assert "SERENA_CANGJIE_DYLD_LIBRARY_PATH" in env
-    assert "DYLD_FALLBACK_LIBRARY_PATH" in env
+    assert "/stale/fb" not in env["SERENA_CANGJIE_DYLD_FALLBACK_LIBRARY_PATH"]
+    assert "SERENA_CANGJIE_DYLD_LIBRARY_PATH" not in env
+    assert "DYLD_LIBRARY_PATH" not in env
 
-    # modulesHomeOption and stdLibPathOption forwarded into initializationOptions
-    opts = build_lspserver_init_options(
-        {
-            "modulesHomeOption": "/custom/modules",
-            "stdLibPathOption": "/custom/stdlib",
-            "initializationOptions": {"existing": True},
-        }
+    # Stale helper vars also popped when sdk_root is None or non-Darwin
+    bare = ResolvedBackend(kind="lspserver", executable=str(exe), source="ls_path", sdk_root=None)
+    cmd_no_sdk, env_no_sdk = build_lspserver_launch_spec(
+        bare,
+        base_env={
+            "PATH": "/usr/bin",
+            "SERENA_CANGJIE_DYLD_FALLBACK_LIBRARY_PATH": "/stale/fb",
+            "SERENA_CANGJIE_DYLD_LIBRARY_PATH": "/stale/lib",
+        },
+        system="Darwin",
+        machine="arm64",
     )
-    assert opts == {
+    assert "SERENA_CANGJIE_DYLD_FALLBACK_LIBRARY_PATH" not in env_no_sdk
+    assert "SERENA_CANGJIE_DYLD_LIBRARY_PATH" not in env_no_sdk
+    assert cmd_no_sdk[1] == "-P"
+
+    # Real subprocess CWD hijack defense + zero runpy RuntimeWarning + stale helper cleanup + bare command execvp
+    hijack_dir = tmp_path / "untrusted repo's dir"
+    (hijack_dir / "serena_cangjie").mkdir(parents=True)
+    (hijack_dir / "serena_cangjie" / "__init__.py").write_text("raise SystemExit(99)\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin dir"
+    bin_dir.mkdir()
+    probe_exe = bin_dir / "fake-bare-lsp"
+    probe_exe.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "print(json.dumps({\n"
+        '  "argv": sys.argv[1:],\n'
+        '  "fb": os.environ.get("DYLD_FALLBACK_LIBRARY_PATH"),\n'
+        '  "dyld_lib": os.environ.get("DYLD_LIBRARY_PATH"),\n'
+        '  "stale_fb": os.environ.get("SERENA_CANGJIE_DYLD_FALLBACK_LIBRARY_PATH"),\n'
+        '  "stale_lib": os.environ.get("SERENA_CANGJIE_DYLD_LIBRARY_PATH"),\n'
+        "}))\n",
+        encoding="utf-8",
+    )
+    probe_exe.chmod(probe_exe.stat().st_mode | stat.S_IXUSR)
+
+    bare_cmd, bare_env = build_lspserver_launch_spec(
+        ResolvedBackend(kind="lspserver", executable="fake-bare-lsp", source="PATH", sdk_root=sdk),
+        base_env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "SERENA_CANGJIE_DYLD_LIBRARY_PATH": "/stale/lib",
+        },
+        system="Darwin",
+        machine="arm64",
+    )
+    proc = subprocess.run(
+        bare_cmd,
+        cwd=hijack_dir,
+        env=bare_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+    assert "RuntimeWarning" not in proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["argv"] == ["--enable-log=false"]
+    assert str(sdk / "runtime" / "lib" / "darwin_aarch64_cjnative") in payload["fb"]
+    assert payload["dyld_lib"] is None
+    assert payload["stale_fb"] is None
+    assert payload["stale_lib"] is None
+
+
+def test_lspserver_top_level_init_options_override_nested_and_empty_base_cmd(tmp_path: Path) -> None:
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+
+    sdk = tmp_path / "cangjie"
+    _make_fake_sdk(sdk, system="Darwin")
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={
+            "cangjie": {
+                "backend": "lspserver",
+                "ls_path": str(sdk / "tools" / "bin" / "LSPServer"),
+                "ls_base_cmd": [],
+                "modulesHomeOption": "/top/modules",
+                "stdLibPathOption": "/top/stdlib",
+                "initializationOptions": {
+                    "modulesHomeOption": "/nested/modules",
+                    "stdLibPathOption": "/nested/stdlib",
+                    "existing": True,
+                },
+            }
+        },
+    )
+    ls = CangjieLanguageServer(cfg, str(tmp_path), settings)
+    params = ls._create_initialize_params()
+    assert params["initializationOptions"] == {
         "existing": True,
-        "modulesHomeOption": "/custom/modules",
-        "stdLibPathOption": "/custom/stdlib",
+        "modulesHomeOption": "/top/modules",
+        "stdLibPathOption": "/top/stdlib",
     }
+    assert any("LSPServer" in part for part in ls._get_process_launch_info().cmd)
 
 
-def test_lspserver_warns_on_untrusted_project(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+def test_lspserver_warns_on_untrusted_project_with_explicit_backend(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
     from solidlsp.ls_config import LanguageServerConfig
     from solidlsp.settings import SolidLSPSettings
 
@@ -139,7 +259,24 @@ def test_lspserver_warns_on_untrusted_project(caplog: pytest.LogCaptureFixture, 
     assert any("enableMacroInLSP" in r.message and "CompilerCangjieProject.cpp:186" in r.message for r in caplog.records)
 
 
-def test_cjls_untrusted_project_forces_macro_expansion_false(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "init_opts,expected,expect_warning",
+    [
+        (None, {"macroExpansion": False}, False),
+        ("not-a-dict", {"macroExpansion": False}, True),
+        ({"macroExpansion": True, "other": 1}, {"macroExpansion": False, "other": 1}, True),
+        ({"macro_expansion": 1, "other": 2}, {"macroExpansion": False, "other": 2}, True),
+        ({"MACROEXPANSION": "true"}, {"macroExpansion": False}, True),
+        ({"MacroExpansion": False, "macro_Expansion": 0}, {"macroExpansion": False}, False),
+    ],
+)
+def test_cjls_untrusted_project_forces_macro_expansion_false_for_all_variants(
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    init_opts: object,
+    expected: dict,
+    expect_warning: bool,
+) -> None:
     from solidlsp.ls_config import LanguageServerConfig
     from solidlsp.settings import SolidLSPSettings
 
@@ -157,14 +294,24 @@ def test_cjls_untrusted_project_forces_macro_expansion_false(tmp_path: Path) -> 
             "cangjie": {
                 "backend": "cjls",
                 "ls_path": str(fake_cjls),
-                "initializationOptions": {"macroExpansion": True, "other": 1},
+                "ls_base_cmd": [],
+                "initializationOptions": init_opts,
             }
         },
     )
-    ls = CangjieLanguageServer(cfg, str(tmp_path), settings)
-    params = ls._create_initialize_params()
-    assert params["initializationOptions"]["macroExpansion"] is False
-    assert params["initializationOptions"]["other"] == 1
+    with caplog.at_level(logging.WARNING, logger="serena_cangjie.cjls"):
+        ls = CangjieLanguageServer(cfg, str(tmp_path), settings)
+        params = ls._create_initialize_params()
+        # Also test direct finalize_initialize_params with non-dict/None bypass
+        direct = ls._backend.finalize_initialize_params({"initializationOptions": init_opts})
+
+    assert params["initializationOptions"] == expected
+    assert direct["initializationOptions"] == expected
+    has_warning = any(
+        r.levelno >= logging.WARNING and ("macroExpansion" in r.message or "initializationOptions" in r.message)
+        for r in caplog.records
+    )
+    assert has_warning is expect_warning
 
 
 def test_cjls_progress_wait_and_binary_source_roots_and_timeout_alignment() -> None:
@@ -174,7 +321,6 @@ def test_cjls_progress_wait_and_binary_source_roots_and_timeout_alignment() -> N
     assert resolve_load_timeout(300.0) == 180.0
     assert resolve_load_timeout(None) == 180.0
 
-    # Fake SolidLanguageServer interface for unit-testing _start_server behavior without a binary
     handlers: dict[str, object] = {}
     notifications: dict[str, object] = {}
 
@@ -193,7 +339,6 @@ def test_cjls_progress_wait_and_binary_source_roots_and_timeout_alignment() -> N
             def emit():
                 time.sleep(0.05)
                 notifications["cjls/binarySourceRoots"]({"roots": ["/fake"]})
-                # Non-matching token must not mark loaded
                 notifications["$/progress"]({"token": "other/task", "value": {"kind": "end"}})
                 assert not backend._loaded.is_set()
                 time.sleep(0.05)
@@ -212,7 +357,6 @@ def test_cjls_progress_wait_and_binary_source_roots_and_timeout_alignment() -> N
     assert backend._loaded.is_set()
     assert "cjls/binarySourceRoots" in notifications
 
-    # Verify timeout alignment: request_timeout=0.15 fails quickly (~0.15s), not 180s
     fake_ls_timeout = MagicMock()
     fake_ls_timeout.server = MagicMock(_request_timeout=0.15)
     fake_ls_timeout.server.send.initialize.return_value = {"capabilities": {}}
@@ -287,7 +431,6 @@ main(): Int64 {
         encoding="utf-8",
     )
 
-    # 1. Verify serena-agent auto-detects .cj project as "cangjie"
     serena_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False)
     proj_cfg = ProjectConfig.autogenerate(proj, serena_cfg, save_to_disk=False, interactive=False)
     assert [ls_id.get_key() for ls_id in proj_cfg.language_servers] == ["cangjie"]
@@ -312,13 +455,11 @@ main(): Int64 {
         assert any("hello" in n for n in names), f"Missing hello in {names}"
         assert root_syms
 
-        # Cross-file definition: `greet` call in src/main.cj line 5 col 13
         defs = ls.request_definition("src/main.cj", 5, 13)
         assert defs, "Expected definition location for greet()"
         assert defs[0]["relativePath"].replace(os.sep, "/").endswith("src/helper.cj")
         assert defs[0]["range"]["start"]["line"] == 2
 
-        # Cross-file references: `greet` decl in src/helper.cj line 2 col 13
         refs = ls.request_references("src/helper.cj", 2, 13)
         ref_files = {r["relativePath"].replace(os.sep, "/") for r in refs}
         assert any(p.endswith("src/helper.cj") for p in ref_files), f"Expected helper.cj in {ref_files}"

@@ -46,7 +46,7 @@ def build_lspserver_init_options(custom_settings: Mapping[str, Any] | None = Non
 
 def build_lspserver_launch_spec(
     resolved: ResolvedBackend,
-    extra_args: list[str] | None = None,
+    raw_cmd: list[str] | None = None,
     *,
     system: str | None = None,
     machine: str | None = None,
@@ -57,8 +57,9 @@ def build_lspserver_launch_spec(
 
     On macOS, SolidLSP launches commands through ``/bin/sh -c`` (``shell=True``),
     which strips ``DYLD_*`` variables under System Integrity Protection (SIP).
-    We therefore invoke a lightweight non-SIP Python trampoline that restores
-    ``DYLD_FALLBACK_LIBRARY_PATH`` and ``DYLD_LIBRARY_PATH`` right before ``execv``.
+    We therefore invoke a lightweight non-SIP Python trampoline with ``-P``
+    (preventing CWD import hijacking) that restores ``DYLD_FALLBACK_LIBRARY_PATH``
+    right before ``os.execvp``.
     """
     effective_system = platform.system() if system is None else system
     if resolved.sdk_root is not None:
@@ -66,19 +67,21 @@ def build_lspserver_launch_spec(
     else:
         env = dict(os.environ if base_env is None else base_env)
 
-    base_cmd = [resolved.executable, "--enable-log=false"]
-    if extra_args:
-        base_cmd.extend(extra_args)
+    # Always strip stale helper variables inherited from the parent environment.
+    env.pop(_ENV_DYLD_FALLBACK, None)
+    env.pop(_ENV_DYLD_LIBRARY, None)
+
+    target_cmd = list(raw_cmd) if raw_cmd is not None else [resolved.executable, "--enable-log=false"]
+    if not target_cmd:
+        raise ValueError("LSPServer launch command must not be empty.")
 
     if effective_system == "Darwin":
         if env.get("DYLD_FALLBACK_LIBRARY_PATH"):
             env[_ENV_DYLD_FALLBACK] = env["DYLD_FALLBACK_LIBRARY_PATH"]
-        if env.get("DYLD_LIBRARY_PATH"):
-            env[_ENV_DYLD_LIBRARY] = env["DYLD_LIBRARY_PATH"]
         py = python_executable or sys.executable
-        cmd = [py, "-m", "serena_cangjie.lspserver", "--exec-with-dyld", "--", *base_cmd]
+        cmd = [py, "-P", "-m", "serena_cangjie.lspserver", "--exec-with-dyld", "--", *target_cmd]
     else:
-        cmd = base_cmd
+        cmd = target_cmd
 
     return cmd, env
 
@@ -118,8 +121,10 @@ class OfficialLspServerBackend:
         class _Provider(LanguageServerDependencyProviderSinglePath):
             def _get_custom_base_command(self) -> list[str] | None:
                 base_command = self._custom_settings.get("ls_base_cmd", None)
-                if base_command is not None and isinstance(base_command, list):
+                if isinstance(base_command, list) and base_command:
                     return base_command
+                if base_command is not None:
+                    log.warning("Ignoring empty or invalid 'ls_base_cmd': %s", base_command)
                 # Always use the resolved (tilde-expanded, validated) executable path.
                 return [resolved.executable]
 
@@ -137,23 +142,8 @@ class OfficialLspServerBackend:
         return _Provider(ls.custom_settings, ls._ls_resources_dir)
 
     def create_process_launch_info(self) -> ProcessLaunchInfo:
-        provider = self._ls._get_dependency_provider()
-        raw_cmd = provider.create_launch_command()
-        target_exe, *args = raw_cmd
-        resolved_for_cmd = ResolvedBackend(
-            kind="lspserver",
-            executable=target_exe,
-            source=self._resolved.source,
-            sdk_root=self._resolved.sdk_root,
-            envsetup_path=self._resolved.envsetup_path,
-        )
-        cmd, env = build_lspserver_launch_spec(resolved_for_cmd, extra_args=args)
-        # Drop the default --enable-log=false duplicate injected by build_lspserver_launch_spec
-        if platform.system() == "Darwin":
-            sep_idx = cmd.index("--")
-            cmd = cmd[: sep_idx + 1] + raw_cmd
-        else:
-            cmd = raw_cmd
+        raw_cmd = self._ls._get_dependency_provider().create_launch_command()
+        cmd, env = build_lspserver_launch_spec(self._resolved, raw_cmd=raw_cmd)
         return ProcessLaunchInfo(cmd=cmd, cwd=self._ls.repository_root_path, env=env)
 
     def create_base_initialize_params(self) -> dict[str, Any]:
@@ -178,6 +168,20 @@ class OfficialLspServerBackend:
         }
 
     def finalize_initialize_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        # DefaultInitializeParamsBuilder merges nested initializationOptions on top of base options.
+        # Re-apply explicit top-level SDK options so they always take precedence.
+        settings = self._ls.custom_settings.settings
+        overrides = {
+            key: settings[key]
+            for key in _INIT_OPTION_KEYS
+            if key in settings and settings[key] is not None
+        }
+        if overrides:
+            init_opts = params.get("initializationOptions")
+            if not isinstance(init_opts, dict):
+                init_opts = {}
+                params["initializationOptions"] = init_opts
+            init_opts.update(overrides)
         return params
 
     def start_server(self) -> None:
@@ -234,20 +238,17 @@ class OfficialLspServerBackend:
 
 def _exec_with_dyld(argv: list[str]) -> None:
     if "--" not in argv:
-        raise SystemExit("Usage: python -m serena_cangjie.lspserver --exec-with-dyld -- <exe> [args...]")
+        raise SystemExit("Usage: python -P -m serena_cangjie.lspserver --exec-with-dyld -- <exe> [args...]")
     target_args = argv[argv.index("--") + 1 :]
     if not target_args:
         raise SystemExit("Missing executable after '--'")
 
     fallback = os.environ.pop(_ENV_DYLD_FALLBACK, None)
-    lib_path = os.environ.pop(_ENV_DYLD_LIBRARY, None)
+    os.environ.pop(_ENV_DYLD_LIBRARY, None)
     if fallback:
         os.environ["DYLD_FALLBACK_LIBRARY_PATH"] = fallback
-    if lib_path:
-        os.environ["DYLD_LIBRARY_PATH"] = lib_path
 
-    exe = target_args[0]
-    os.execv(exe, target_args)
+    os.execvp(target_args[0], target_args)
 
 
 if __name__ == "__main__":

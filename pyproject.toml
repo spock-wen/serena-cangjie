@@ -15,7 +15,6 @@ authors = [
 keywords = ["serena", "solidlsp", "cangjie", "lsp", "cjls"]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -24,7 +23,14 @@ classifiers = [
 ]
 dependencies = [
     "serena-agent>=2.1.0,<3",
+    "overrides>=7.7,<8",
 ]
+
+# TODO: Uncomment and replace placeholder URLs once the public repository is created.
+# [project.urls]
+# Homepage = "https://github.com/<owner>/serena-cangjie"
+# Repository = "https://github.com/<owner>/serena-cangjie"
+# Issues = "https://github.com/<owner>/serena-cangjie/issues"
 
 [project.optional-dependencies]
 dev = [

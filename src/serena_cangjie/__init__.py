@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from overrides import override
 from solidlsp.dependency_provider import LanguageServerDependencyProvider
@@ -18,9 +18,9 @@ from solidlsp.lsp_protocol_handler.lsp_types import InitializeParams
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 
-from .cjls import CjlsBackend
-from .detect import resolve_backend
-from .lspserver import OfficialLspServerBackend
+if TYPE_CHECKING:
+    from .cjls import CjlsBackend
+    from .lspserver import OfficialLspServerBackend
 
 __version__ = "0.1.0"
 __all__ = ["CANGJIE_LS_ID", "CangjieLanguageServer", "__version__", "register"]
@@ -37,10 +37,20 @@ class CangjieLanguageServer(SolidLanguageServer):
         repository_root_path: str,
         solidlsp_settings: SolidLSPSettings,
     ) -> None:
+        # Delayed imports keep `python -P -m serena_cangjie.<submodule>` free of runpy RuntimeWarning.
+        from .cjls import CjlsBackend
+        from .detect import resolve_backend
+        from .lspserver import OfficialLspServerBackend
+
         custom_settings = solidlsp_settings.get_ls_specific_settings(config.ls_id)
-        backend_pref = str(custom_settings.get("backend", "auto"))
+        raw_backend = custom_settings.get("backend", "auto")
+        backend_pref = "auto" if raw_backend is None else str(raw_backend)
         ls_path = custom_settings.get("ls_path", None)
-        resolved = resolve_backend(backend=backend_pref, ls_path=ls_path)
+        resolved = resolve_backend(
+            backend=backend_pref,
+            ls_path=ls_path,
+            is_project_trusted=config.is_project_trusted,
+        )
 
         # SolidLanguageServer.__init__ triggers _create_process_launch_info() immediately,
         # so bind config and backend strategy before calling super().__init__.
@@ -100,9 +110,11 @@ CANGJIE_LS_ID = ExternalLanguageServerId(
 def register() -> None:
     """Idempotently register the Cangjie language server with SolidLSP."""
     registry = LanguageServerRegistry.get_instance()
+    key = CANGJIE_LS_ID.get_key()
     try:
         registry.register(CANGJIE_LS_ID)
     except ValueError as exc:
-        if "already registered" not in str(exc):
+        expected_msg = f"Language server id is already registered: {key}"
+        if str(exc) != expected_msg or registry.resolve(key) is not CANGJIE_LS_ID:
             raise
-        log.debug("Language server 'cangjie' is already registered; skipping.")
+        log.debug("Language server '%s' is already registered; skipping.", key)

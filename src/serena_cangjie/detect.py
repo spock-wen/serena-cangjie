@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
-import pwd
+import re
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -16,6 +16,7 @@ BackendKind = Literal["lspserver", "cjls"]
 VALID_BACKENDS = ("auto", "lspserver", "cjls")
 
 CJLS_RELEASE_URL = "https://github.com/ide4cj/cjls/releases/tag/v0.6.0"
+_SEMVER_RE = re.compile(r"(?<!\d)(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?")
 
 MACRO_SECURITY_WARNING = (
     "Official Cangjie LSPServer hardcodes enableMacroInLSP = true "
@@ -57,12 +58,27 @@ class ProbeDetails:
     homes: list[Path]
     home_mismatch: bool
     env_vars: dict[str, str | None]
+    is_project_trusted: bool = True
     lspserver: ResolvedBackend | None = None
     cjls: ResolvedBackend | None = None
     selected: ResolvedBackend | None = None
     searched_lspserver: list[str] = field(default_factory=list)
     searched_cjls: list[str] = field(default_factory=list)
     error: str | None = None
+
+
+def _get_posix_pw_dir() -> Path | None:
+    try:
+        import pwd
+    except ImportError:
+        return None
+    if not hasattr(os, "getuid"):
+        return None
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None
+    return Path(pw_dir) if pw_dir else None
 
 
 def get_user_homes() -> list[Path]:
@@ -77,13 +93,9 @@ def get_user_homes() -> list[Path]:
             homes.append(path)
 
     _add(Path.home())
-    if hasattr(pwd, "getpwuid") and hasattr(os, "getuid"):
-        try:
-            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
-            if pw_dir:
-                _add(Path(pw_dir))
-        except KeyError:
-            pass
+    pw_dir = _get_posix_pw_dir()
+    if pw_dir is not None:
+        _add(pw_dir)
     return homes
 
 
@@ -101,6 +113,10 @@ def _exe_name(stem: str, system: str) -> str:
 
 def _envsetup_name(system: str) -> str:
     return "envsetup.bat" if system == "Windows" else "envsetup.sh"
+
+
+def _path_sep(system: str) -> str:
+    return ";" if system == "Windows" else ":"
 
 
 def _validate_sdk_root(sdk_root: Path, system: str) -> tuple[Path, Path] | None:
@@ -125,10 +141,34 @@ def _infer_sdk_root_from_exe(exe: Path, system: str) -> tuple[Path, Path] | None
     return None
 
 
+def _semver_sort_key(path: Path) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...], str]:
+    """Return a SemVer 2.0.0 descending sort key (stable > prerelease, numeric ids as ints)."""
+    label = path.parent.name if path.name.lower() == "cangjie" and path.parent.name else path.name
+    match = _SEMVER_RE.search(label)
+    if not match:
+        return (0, 0, 0, 0, (), str(path))
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease = match.group(4)
+    if not prerelease:
+        return (major, minor, patch, 1, (), str(path))
+    pre_key: list[tuple[int, int, str]] = []
+    for ident in prerelease.split("."):
+        if ident.isdigit():
+            pre_key.append((0, int(ident), ""))
+        else:
+            pre_key.append((1, 0, ident))
+    return (major, minor, patch, 0, tuple(pre_key), str(path))
+
+
+def sort_sdk_paths(paths: Sequence[Path]) -> list[Path]:
+    """Sort candidate SDK root paths newest SemVer first."""
+    return sorted(paths, key=_semver_sort_key, reverse=True)
+
+
 def _expand_glob_roots(base: Path, pattern: str) -> list[Path]:
     if not base.exists():
         return []
-    return sorted((p for p in base.glob(pattern) if p.is_dir()), reverse=True)
+    return sort_sdk_paths([p for p in base.glob(pattern) if p.is_dir()])
 
 
 def _common_lspserver_sdk_roots(system: str, homes: Sequence[Path]) -> list[Path]:
@@ -192,18 +232,13 @@ def _detect_lspserver(
     which_fn: Callable[[str], str | None],
     searched: list[str],
 ) -> ResolvedBackend | None:
-    # 2. Environment variables: CANGJIE_HOME -> CANGJIE_SDK_HOME -> parent(CANGJIE_PATH)
-    for var_name, use_parent in (
-        ("CANGJIE_HOME", False),
-        ("CANGJIE_SDK_HOME", False),
-        ("CANGJIE_PATH", True),
-    ):
+    sep = _path_sep(system)
+    # 2. Environment variables: CANGJIE_HOME -> CANGJIE_SDK_HOME -> parent(entries of CANGJIE_PATH)
+    for var_name in ("CANGJIE_HOME", "CANGJIE_SDK_HOME"):
         raw = env.get(var_name)
         if not raw:
             continue
         sdk_root = Path(raw).expanduser()
-        if use_parent:
-            sdk_root = sdk_root.parent
         searched.append(f"env:{var_name} -> {sdk_root}")
         hit = _validate_sdk_root(sdk_root, system)
         if hit is not None:
@@ -215,6 +250,24 @@ def _detect_lspserver(
                 sdk_root=sdk_root,
                 envsetup_path=envsetup,
             )
+
+    raw_cj_path = env.get("CANGJIE_PATH")
+    if raw_cj_path:
+        for entry in (part.strip() for part in raw_cj_path.split(sep)):
+            if not entry:
+                continue
+            sdk_root = Path(entry).expanduser().parent
+            searched.append(f"env:CANGJIE_PATH -> {sdk_root}")
+            hit = _validate_sdk_root(sdk_root, system)
+            if hit is not None:
+                exe, envsetup = hit
+                return ResolvedBackend(
+                    kind="lspserver",
+                    executable=str(exe),
+                    source="env:CANGJIE_PATH",
+                    sdk_root=sdk_root,
+                    envsetup_path=envsetup,
+                )
 
     # 3. PATH lookup
     which_name = _exe_name("LSPServer", system)
@@ -273,8 +326,23 @@ def _detect_cjls(
     return None
 
 
-def _build_missing_error(backend: str, searched_lsp: Sequence[str], searched_cjls: Sequence[str]) -> str:
-    lines = [f"No Cangjie language server found for backend='{backend}'."]
+def _build_missing_error(
+    backend: str,
+    searched_lsp: Sequence[str],
+    searched_cjls: Sequence[str],
+    *,
+    untrusted_auto: bool = False,
+) -> str:
+    if untrusted_auto:
+        lines = [
+            "Refusing to auto-select official Cangjie LSPServer for an untrusted repository "
+            "(fail-closed because is_project_trusted=False).",
+            f"Reason: {MACRO_SECURITY_WARNING}",
+            "To opt in explicitly despite macro execution risk, set "
+            'ls_specific_settings.cangjie.backend: "lspserver".',
+        ]
+    else:
+        lines = [f"No Cangjie language server found for backend='{backend}'."]
     if searched_lsp:
         lines.append("Searched official LSPServer locations:")
         lines.extend(f"  - {item}" for item in searched_lsp)
@@ -283,11 +351,18 @@ def _build_missing_error(backend: str, searched_lsp: Sequence[str], searched_cjl
         lines.append("Searched cjls locations:")
         lines.extend(f"  - {item}" for item in searched_cjls)
     lines.append(CJLS_INSTALL_GUIDANCE)
-    lines.append(f"Security note: {MACRO_SECURITY_WARNING}")
+    if not untrusted_auto:
+        lines.append(f"Security note: {MACRO_SECURITY_WARNING}")
     return "\n".join(lines)
 
 
-def _resolve_explicit_ls_path(ls_path: str, backend: str, system: str) -> ResolvedBackend:
+def _resolve_explicit_ls_path(
+    ls_path: str,
+    backend: str,
+    system: str,
+    *,
+    is_project_trusted: bool,
+) -> ResolvedBackend:
     exe = Path(ls_path).expanduser()
     if not _is_executable(exe, system):
         raise FileNotFoundError(
@@ -297,6 +372,13 @@ def _resolve_explicit_ls_path(ls_path: str, backend: str, system: str) -> Resolv
         kind: BackendKind = "cjls" if "cjls" in exe.stem.lower() else "lspserver"
     else:
         kind = backend  # type: ignore[assignment]
+
+    if kind == "lspserver" and backend == "auto" and not is_project_trusted:
+        raise PermissionError(
+            "Refusing to auto-select official LSPServer ls_path for an untrusted repository "
+            "(is_project_trusted=False). Set ls_specific_settings.cangjie.backend: \"lspserver\" "
+            f"explicitly if you accept the risk.\n{MACRO_SECURITY_WARNING}"
+        )
 
     if kind == "lspserver":
         inferred = _infer_sdk_root_from_exe(exe, system)
@@ -312,17 +394,19 @@ def _resolve_explicit_ls_path(ls_path: str, backend: str, system: str) -> Resolv
 
 
 def resolve_backend(
-    backend: str = "auto",
+    backend: str | None = "auto",
     ls_path: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
     system: str | None = None,
     homes: Sequence[Path] | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
+    is_project_trusted: bool = True,
 ) -> ResolvedBackend:
     """Resolve the active Cangjie language server following the documented priority order."""
-    if backend not in VALID_BACKENDS:
-        raise ValueError(f"Invalid backend '{backend}'; expected one of {VALID_BACKENDS}.")
+    effective_backend = "auto" if backend is None else backend
+    if effective_backend not in VALID_BACKENDS:
+        raise ValueError(f"Invalid backend '{effective_backend}'; expected one of {VALID_BACKENDS}.")
 
     effective_env = os.environ if env is None else env
     effective_system = platform.system() if system is None else system
@@ -330,34 +414,49 @@ def resolve_backend(
 
     # 1. Explicit ls_path (never silently fall back on missing/non-executable path)
     if ls_path:
-        return _resolve_explicit_ls_path(ls_path, backend, effective_system)
+        return _resolve_explicit_ls_path(
+            ls_path,
+            effective_backend,
+            effective_system,
+            is_project_trusted=is_project_trusted,
+        )
 
     searched_lsp: list[str] = []
     searched_cjls: list[str] = []
 
-    if backend in ("auto", "lspserver"):
+    # Under auto + untrusted, fail-closed: only allow cjls unless user explicitly opts into lspserver.
+    if effective_backend == "auto" and not is_project_trusted:
+        hit = _detect_cjls(effective_system, effective_homes, which_fn, searched_cjls)
+        if hit is not None:
+            return hit
+        raise FileNotFoundError(
+            _build_missing_error(effective_backend, searched_lsp, searched_cjls, untrusted_auto=True)
+        )
+
+    if effective_backend in ("auto", "lspserver"):
         hit = _detect_lspserver(effective_env, effective_system, effective_homes, which_fn, searched_lsp)
         if hit is not None:
             return hit
-        if backend == "lspserver":
-            raise FileNotFoundError(_build_missing_error(backend, searched_lsp, searched_cjls))
+        if effective_backend == "lspserver":
+            raise FileNotFoundError(_build_missing_error(effective_backend, searched_lsp, searched_cjls))
 
-    if backend in ("auto", "cjls"):
+    if effective_backend in ("auto", "cjls"):
         hit = _detect_cjls(effective_system, effective_homes, which_fn, searched_cjls)
         if hit is not None:
             return hit
 
-    raise FileNotFoundError(_build_missing_error(backend, searched_lsp, searched_cjls))
+    raise FileNotFoundError(_build_missing_error(effective_backend, searched_lsp, searched_cjls))
 
 
 def probe_environment(
-    backend: str = "auto",
+    backend: str | None = "auto",
     ls_path: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
     system: str | None = None,
     homes: Sequence[Path] | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
+    is_project_trusted: bool = True,
 ) -> ProbeDetails:
     """Inspect both backends and return full diagnostic details for doctor CLI."""
     effective_env = os.environ if env is None else env
@@ -369,6 +468,7 @@ def probe_environment(
         system=effective_system,
         homes=effective_homes,
         home_mismatch=home_mismatch,
+        is_project_trusted=is_project_trusted,
         env_vars={
             "CANGJIE_HOME": effective_env.get("CANGJIE_HOME"),
             "CANGJIE_SDK_HOME": effective_env.get("CANGJIE_SDK_HOME"),
@@ -387,8 +487,9 @@ def probe_environment(
             system=effective_system,
             homes=effective_homes,
             which_fn=which_fn,
+            is_project_trusted=is_project_trusted,
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, PermissionError, ValueError) as exc:
         details.error = str(exc)
     return details
 
@@ -437,17 +538,23 @@ def _prepend_paths(existing: str | None, new_entries: Sequence[Path], sep: str) 
     return sep.join(entries)
 
 
-def _strip_old_cangjie_paths(existing: str | None, old_home: str, user_home: Path, sep: str) -> str | None:
-    if not existing:
-        return existing
-    old_prefix = old_home.rstrip("/\\") + os.sep
+def _strip_old_cangjie_paths(
+    existing: str,
+    old_home: str,
+    user_home: Path,
+    sep: str,
+    system: str,
+) -> str | None:
+    slash = "\\" if system == "Windows" else "/"
+    old_clean = old_home.rstrip("/\\")
+    old_prefix = f"{old_clean}{slash}"
     cjpm_bin = str(user_home / ".cjpm" / "bin")
     kept = [
         item
         for item in existing.split(sep)
-        if item and not item.startswith(old_prefix) and item != cjpm_bin
+        if item and item != old_clean and not item.startswith(old_prefix) and item != cjpm_bin
     ]
-    return sep.join(kept)
+    return sep.join(kept) if kept else None
 
 
 def build_lspserver_env(
@@ -460,20 +567,21 @@ def build_lspserver_env(
     """Construct subprocess environment variables matching envsetup.sh / envsetup.bat."""
     effective_system = platform.system() if system is None else system
     effective_machine = platform.machine() if machine is None else machine
-    sep = ";" if effective_system == "Windows" else ":"
+    sep = _path_sep(effective_system)
     env = dict(os.environ if base_env is None else base_env)
 
     old_home = env.get("CANGJIE_HOME")
-    user_home = get_user_homes()[0]
+    user_home = _get_posix_pw_dir() or Path.home()
     if old_home:
         for var in ("PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"):
             if var in env:
-                stripped = _strip_old_cangjie_paths(env[var], old_home, user_home, sep)
-                env[var] = stripped or ""
+                stripped = _strip_old_cangjie_paths(env[var], old_home, user_home, sep, effective_system)
+                if stripped is None:
+                    env.pop(var, None)
+                else:
+                    env[var] = stripped
 
     env["CANGJIE_HOME"] = str(sdk_root)
-    if not env.get("CANGJIE_PATH"):
-        env["CANGJIE_PATH"] = str(sdk_root)
 
     lib_dirs = _runtime_lib_dirs(sdk_root, effective_system, effective_machine)
     path_entries = [sdk_root / "bin", sdk_root / "tools" / "bin"]
@@ -485,11 +593,11 @@ def build_lspserver_env(
         env["PATH"] = f"{env['PATH']}{sep}{cjpm_bin}" if env["PATH"] else cjpm_bin
 
     if effective_system == "Darwin":
+        # Match envsetup.sh: set DYLD_FALLBACK_LIBRARY_PATH only (do not inject DYLD_LIBRARY_PATH).
         if lib_dirs:
             env["DYLD_FALLBACK_LIBRARY_PATH"] = _prepend_paths(
                 env.get("DYLD_FALLBACK_LIBRARY_PATH"), lib_dirs, sep
             )
-            env["DYLD_LIBRARY_PATH"] = _prepend_paths(env.get("DYLD_LIBRARY_PATH"), lib_dirs, sep)
         if "SDKROOT" not in env and platform.system() == "Darwin":
             try:
                 sdkroot = subprocess.check_output(

@@ -52,8 +52,10 @@ class CjlsBackend:
         class _Provider(LanguageServerDependencyProviderSinglePath):
             def _get_custom_base_command(self) -> list[str] | None:
                 base_command = self._custom_settings.get("ls_base_cmd", None)
-                if base_command is not None and isinstance(base_command, list):
+                if isinstance(base_command, list) and base_command:
                     return base_command
+                if base_command is not None:
+                    log.warning("Ignoring empty or invalid 'ls_base_cmd': %s", base_command)
                 return [resolved.executable]
 
             def _get_or_install_core_dependency(self) -> str:
@@ -66,6 +68,8 @@ class CjlsBackend:
 
     def create_process_launch_info(self) -> ProcessLaunchInfo:
         cmd = self._ls._get_dependency_provider().create_launch_command()
+        if not cmd:
+            raise ValueError("cjls launch command must not be empty.")
         return ProcessLaunchInfo(cmd=cmd, cwd=self._ls.repository_root_path, env={})
 
     def create_base_initialize_params(self) -> dict[str, Any]:
@@ -93,15 +97,29 @@ class CjlsBackend:
 
     def finalize_initialize_params(self, params: dict[str, Any]) -> dict[str, Any]:
         # DefaultInitializeParamsBuilder merges user initializationOptions on top of base options.
-        # Re-enforce macroExpansion=False for untrusted projects so custom settings cannot re-enable it.
+        # Fail-closed on untrusted projects: sanitize None/non-dict values and all case/underscore variants.
         if not self._ls.config.is_project_trusted:
-            init_opts = params.setdefault("initializationOptions", {})
-            if isinstance(init_opts, dict):
-                if init_opts.get("macroExpansion") is True:
-                    log.warning(
-                        "Overriding initializationOptions.macroExpansion=True to False because project is untrusted."
-                    )
-                init_opts["macroExpansion"] = False
+            init_opts = params.get("initializationOptions")
+            if init_opts is None:
+                params["initializationOptions"] = {"macroExpansion": False}
+                return params
+            if not isinstance(init_opts, dict):
+                log.warning(
+                    "Replacing non-dict initializationOptions (%s) with {'macroExpansion': False} because project is untrusted.",
+                    type(init_opts).__name__,
+                )
+                params["initializationOptions"] = {"macroExpansion": False}
+                return params
+            for key in list(init_opts.keys()):
+                if isinstance(key, str) and key.lower().replace("_", "") == "macroexpansion":
+                    val = init_opts.pop(key)
+                    if bool(val):
+                        log.warning(
+                            "Overriding initializationOptions.%s=%r to macroExpansion=False because project is untrusted.",
+                            key,
+                            val,
+                        )
+            init_opts["macroExpansion"] = False
         return params
 
     def start_server(self) -> None:

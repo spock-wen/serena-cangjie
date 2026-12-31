@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.metadata
 import json
 import os
-import pwd
 import stat
 import subprocess
 import sys
+import types
 from pathlib import Path
 from unittest.mock import patch
 
@@ -67,7 +68,7 @@ def test_entry_point_group_and_discovery() -> None:
     assert not ls_id.get_source_fn_matcher().is_relevant_filename("main.py")
 
 
-def test_register_is_idempotent_and_propagates_unexpected_value_error() -> None:
+def test_register_is_idempotent_checks_exact_message_and_identity() -> None:
     from serena_cangjie import CANGJIE_LS_ID, register
     from solidlsp.ls_config import LanguageServerRegistry
 
@@ -80,6 +81,19 @@ def test_register_is_idempotent_and_propagates_unexpected_value_error() -> None:
         with pytest.raises(ValueError, match="invalid key format"):
             register()
 
+    # Non-exact "already registered" message must propagate
+    with patch.object(registry, "register", side_effect=ValueError("Language server id is already registered: other")):
+        with pytest.raises(ValueError, match="other"):
+            register()
+
+    # Exact message but colliding different object identity must propagate
+    sentinel = object()
+    with patch.object(
+        registry, "register", side_effect=ValueError("Language server id is already registered: cangjie")
+    ), patch.object(registry, "resolve", return_value=sentinel):
+        with pytest.raises(ValueError, match="already registered: cangjie"):
+            register()
+
 
 def test_serena_auto_detects_cj_project(tmp_path: Path) -> None:
     from serena.config.serena_config import ProjectConfig, SerenaConfig
@@ -89,6 +103,19 @@ def test_serena_auto_detects_cj_project(tmp_path: Path) -> None:
     proj_cfg = ProjectConfig.autogenerate(tmp_path, serena_cfg, save_to_disk=False, interactive=False)
     keys = [ls_id.get_key() for ls_id in proj_cfg.language_servers]
     assert keys == ["cangjie"]
+
+
+def test_detect_module_imports_and_works_without_pwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setitem(sys.modules, "pwd", None)
+    import serena_cangjie.detect as detect_mod
+
+    reloaded = importlib.reload(detect_mod)
+    try:
+        with patch.object(reloaded.Path, "home", return_value=tmp_path):
+            assert reloaded.get_user_homes() == [tmp_path]
+    finally:
+        monkeypatch.undo()
+        importlib.reload(detect_mod)
 
 
 def test_detect_explicit_ls_path_hits_or_errors_without_fallback(tmp_path: Path) -> None:
@@ -108,6 +135,16 @@ def test_detect_explicit_ls_path_hits_or_errors_without_fallback(tmp_path: Path)
     assert res_lsp.executable == str(sdk_exe)
     assert res_lsp.source == "ls_path"
     assert res_lsp.sdk_root == tmp_path / "sdk" / "cangjie"
+
+    # backend=None normalizes to "auto"
+    res_none = resolve_backend(
+        backend=None,
+        ls_path=str(sdk_exe),
+        env={},
+        homes=[tmp_path / "empty_home"],
+        which_fn=lambda _: None,
+    )
+    assert res_none.kind == "lspserver"
 
     res_cjls = resolve_backend(
         backend="auto",
@@ -131,7 +168,67 @@ def test_detect_explicit_ls_path_hits_or_errors_without_fallback(tmp_path: Path)
         )
 
 
-def test_detect_env_precedence_and_envsetup_validation(tmp_path: Path) -> None:
+def test_detect_auto_untrusted_prefers_cjls_and_fails_closed(tmp_path: Path) -> None:
+    from serena_cangjie.detect import resolve_backend
+
+    sdk_root = tmp_path / "sdk" / "cangjie"
+    _make_fake_sdk(sdk_root, system="Darwin")
+    cjls_exe = _make_executable(tmp_path / ".local" / "bin" / "cjls")
+
+    # With cjls available, auto + untrusted picks cjls over LSPServer
+    res = resolve_backend(
+        backend="auto",
+        env={"CANGJIE_HOME": str(sdk_root)},
+        system="Darwin",
+        homes=[tmp_path],
+        which_fn=lambda _: None,
+        is_project_trusted=False,
+    )
+    assert res.kind == "cjls"
+    assert res.executable == str(cjls_exe)
+
+    # Without cjls, auto + untrusted fails closed even when LSPServer exists
+    empty_home = tmp_path / "no-cjls-home"
+    empty_home.mkdir()
+    with pytest.raises(FileNotFoundError) as exc_info:
+        resolve_backend(
+            backend="auto",
+            env={"CANGJIE_HOME": str(sdk_root)},
+            system="Darwin",
+            homes=[empty_home],
+            which_fn=lambda _: None,
+            is_project_trusted=False,
+        )
+    msg = str(exc_info.value)
+    assert "untrusted" in msg.lower()
+    assert 'backend: "lspserver"' in msg
+    assert "enableMacroInLSP" in msg
+
+    # Explicit ls_path pointing to LSPServer under auto + untrusted also fails closed
+    with pytest.raises(PermissionError, match='backend: "lspserver"'):
+        resolve_backend(
+            backend="auto",
+            ls_path=str(sdk_root / "tools" / "bin" / "LSPServer"),
+            env={},
+            system="Darwin",
+            homes=[empty_home],
+            which_fn=lambda _: None,
+            is_project_trusted=False,
+        )
+
+    # Explicit backend="lspserver" still allows it when the user opts in
+    res_opt_in = resolve_backend(
+        backend="lspserver",
+        env={"CANGJIE_HOME": str(sdk_root)},
+        system="Darwin",
+        homes=[empty_home],
+        which_fn=lambda _: None,
+        is_project_trusted=False,
+    )
+    assert res_opt_in.kind == "lspserver"
+
+
+def test_detect_env_precedence_multi_cangjie_path_and_envsetup_validation(tmp_path: Path) -> None:
     from serena_cangjie.detect import resolve_backend
 
     sdk_home = tmp_path / "env_home"
@@ -144,6 +241,8 @@ def test_detect_env_precedence_and_envsetup_validation(tmp_path: Path) -> None:
     sdk_path_exe = _make_fake_sdk(sdk_path_root, system="Linux")
     cj_path_child = sdk_path_root / "modules"
     cj_path_child.mkdir(parents=True)
+    other_dir = tmp_path / "unrelated"
+    other_dir.mkdir()
 
     sdk_no_envsetup = tmp_path / "broken_sdk"
     _make_fake_sdk(sdk_no_envsetup, system="Linux", include_envsetup=False)
@@ -178,10 +277,10 @@ def test_detect_env_precedence_and_envsetup_validation(tmp_path: Path) -> None:
     assert res2.executable == str(sdk_alt_exe)
     assert res2.source == "env:CANGJIE_SDK_HOME"
 
-    # 3. CANGJIE_PATH uses parent directory as sdk_root
+    # 3. CANGJIE_PATH splits on platform separator and checks each entry's parent
     res3 = resolve_backend(
         backend="auto",
-        env={"CANGJIE_PATH": str(cj_path_child)},
+        env={"CANGJIE_PATH": f"{other_dir}:{cj_path_child}"},
         system="Linux",
         homes=[tmp_path / "empty_home"],
         which_fn=lambda _: None,
@@ -189,6 +288,32 @@ def test_detect_env_precedence_and_envsetup_validation(tmp_path: Path) -> None:
     assert res3.executable == str(sdk_path_exe)
     assert res3.sdk_root == sdk_path_root
     assert res3.source == "env:CANGJIE_PATH"
+
+
+def test_detect_semver_ordering_for_multiple_sdks(tmp_path: Path) -> None:
+    from serena_cangjie.detect import resolve_backend, sort_sdk_paths
+
+    versions = ["1.3.0-alpha.2", "1.3.0-alpha.16", "1.3.0", "1.2.1", "1.10.0"]
+    paths = [tmp_path / "Library" / "Cangjie" / f"sdk-ohos-{v}" / "cangjie" for v in versions]
+    ordered = sort_sdk_paths(paths)
+    assert [p.parent.name.removeprefix("sdk-ohos-") for p in ordered] == [
+        "1.10.0",
+        "1.3.0",
+        "1.3.0-alpha.16",
+        "1.3.0-alpha.2",
+        "1.2.1",
+    ]
+
+    for p in paths:
+        _make_fake_sdk(p, system="Darwin")
+    res = resolve_backend(
+        backend="auto",
+        env={},
+        system="Darwin",
+        homes=[tmp_path],
+        which_fn=lambda _: None,
+    )
+    assert res.sdk_root == tmp_path / "Library" / "Cangjie" / "sdk-ohos-1.10.0" / "cangjie"
 
 
 def test_detect_path_lookup_before_common_dirs(tmp_path: Path) -> None:
@@ -212,7 +337,9 @@ def test_detect_path_lookup_before_common_dirs(tmp_path: Path) -> None:
     assert res.source == "PATH"
 
 
-def test_detect_common_dirs_falls_back_from_isolated_home_to_pw_dir(tmp_path: Path) -> None:
+def test_detect_common_dirs_falls_back_from_isolated_home_to_pw_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     from serena_cangjie.detect import get_user_homes, resolve_backend
 
     isolated_home = tmp_path / "proxy-home"
@@ -220,10 +347,9 @@ def test_detect_common_dirs_falls_back_from_isolated_home_to_pw_dir(tmp_path: Pa
     real_home = tmp_path / "real-home"
     real_exe = _make_fake_sdk(real_home / "Library" / "Cangjie" / "sdk-ohos-1.2.1" / "cangjie", system="Darwin")
 
-    fake_pw = pwd.struct_passwd(("tester", "x", os.getuid(), os.getgid(), "", str(real_home), "/bin/sh"))
-    with patch("serena_cangjie.detect.Path.home", return_value=isolated_home), patch(
-        "serena_cangjie.detect.pwd.getpwuid", return_value=fake_pw
-    ):
+    fake_pwd = types.SimpleNamespace(getpwuid=lambda _uid: types.SimpleNamespace(pw_dir=str(real_home)))
+    monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+    with patch("serena_cangjie.detect.Path.home", return_value=isolated_home):
         homes = get_user_homes()
         assert homes == [isolated_home, real_home]
         res = resolve_backend(
@@ -245,7 +371,6 @@ def test_detect_cjls_fallback_and_explicit_backend_and_missing_message(tmp_path:
     sdk_exe = _make_fake_sdk(home_dir / "cangjie", system="Linux")
     cjls_exe = _make_executable(home_dir / ".cargo" / "bin" / "cjls")
 
-    # Auto prefers LSPServer over cjls
     res_auto_lsp = resolve_backend(
         backend="auto",
         env={},
@@ -256,7 +381,6 @@ def test_detect_cjls_fallback_and_explicit_backend_and_missing_message(tmp_path:
     assert res_auto_lsp.kind == "lspserver"
     assert res_auto_lsp.executable == str(sdk_exe)
 
-    # Auto falls back to cjls when LSPServer missing
     empty_home = tmp_path / "empty_home"
     cjls_local = _make_executable(empty_home / ".local" / "bin" / "cjls")
     res_auto_cjls = resolve_backend(
@@ -269,7 +393,6 @@ def test_detect_cjls_fallback_and_explicit_backend_and_missing_message(tmp_path:
     assert res_auto_cjls.kind == "cjls"
     assert res_auto_cjls.executable == str(cjls_local)
 
-    # Explicit backend="cjls" skips LSPServer
     res_forced_cjls = resolve_backend(
         backend="cjls",
         env={"CANGJIE_HOME": str(home_dir / "cangjie")},
@@ -280,7 +403,6 @@ def test_detect_cjls_fallback_and_explicit_backend_and_missing_message(tmp_path:
     assert res_forced_cjls.kind == "cjls"
     assert res_forced_cjls.executable == str(cjls_exe)
 
-    # Missing both raises actionable error without auto-download
     bare_home = tmp_path / "bare"
     bare_home.mkdir()
     with pytest.raises(FileNotFoundError) as exc_info:
@@ -314,7 +436,7 @@ def test_detect_windows_paths_and_invalid_backend(tmp_path: Path) -> None:
         resolve_backend(backend="unknown", env={}, system="Linux", homes=[home_dir], which_fn=lambda _: None)
 
 
-def test_doctor_cli_json_and_macro_warning(tmp_path: Path) -> None:
+def test_doctor_cli_json_untrusted_and_invalid_ls_path(tmp_path: Path) -> None:
     sdk_root = tmp_path / "Library" / "Cangjie" / "sdk-ohos-1.2.1" / "cangjie"
     sdk_exe = _make_fake_sdk(sdk_root, system="Darwin")
     env = os.environ.copy()
@@ -322,7 +444,7 @@ def test_doctor_cli_json_and_macro_warning(tmp_path: Path) -> None:
     env["HOME"] = str(tmp_path)
 
     proc = subprocess.run(
-        [sys.executable, "-m", "serena_cangjie.cli", "doctor", "--json"],
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--json"],
         env=env,
         capture_output=True,
         text=True,
@@ -333,11 +455,12 @@ def test_doctor_cli_json_and_macro_warning(tmp_path: Path) -> None:
     assert data["selected_backend"]["kind"] == "lspserver"
     assert data["selected_backend"]["executable"] == str(sdk_exe)
     assert data["entry_point_registered"] is True
+    assert data["entry_point_value"] == "serena_cangjie:register"
     assert any("enableMacroInLSP" in w and "CompilerCangjieProject.cpp:186" in w for w in data["warnings"])
     assert any("GPL-3.0-or-later" in w for w in data["notices"])
 
     proc_text = subprocess.run(
-        [sys.executable, "-m", "serena_cangjie.cli", "doctor"],
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor"],
         env=env,
         capture_output=True,
         text=True,
@@ -345,6 +468,42 @@ def test_doctor_cli_json_and_macro_warning(tmp_path: Path) -> None:
     )
     assert proc_text.returncode == 0
     assert "enableMacroInLSP" in proc_text.stdout
-    assert "backend: \"cjls\"" in proc_text.stdout
+    assert 'backend: "cjls"' in proc_text.stdout
     assert "v0.6.0" in proc_text.stdout
     assert "SHA256SUMS" in proc_text.stdout
+
+    # Invalid --ls-path exits with code 1 and refuses silent fallback
+    proc_missing = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--ls-path", "/nonexistent/LSPServer"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_missing.returncode == 1
+    assert "does not exist" in proc_missing.stdout
+
+    # --untrusted under auto without cjls fails closed (exit 1)
+    proc_untrusted = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--untrusted", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_untrusted.returncode == 1
+    untrusted_data = json.loads(proc_untrusted.stdout)
+    assert untrusted_data["is_project_trusted"] is False
+    assert untrusted_data["selected_backend"] is None
+    assert "untrusted" in (untrusted_data["error"] or "").lower()
+
+
+def test_doctor_checks_entry_point_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena_cangjie import cli
+
+    fake_ep = types.SimpleNamespace(name="cangjie", value="wrong_pkg:register")
+    monkeypatch.setattr(cli.importlib.metadata, "entry_points", lambda group: [fake_ep])
+    ok, _ver, ep_value, err = cli._check_registration()
+    assert ok is False
+    assert ep_value == "wrong_pkg:register"
+    assert err and "serena_cangjie:register" in err
