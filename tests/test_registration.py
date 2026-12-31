@@ -6,6 +6,7 @@ import importlib
 import importlib.metadata
 import json
 import os
+import platform
 import stat
 import subprocess
 import sys
@@ -121,8 +122,9 @@ def test_detect_module_imports_and_works_without_pwd(monkeypatch: pytest.MonkeyP
 def test_detect_explicit_ls_path_hits_or_errors_without_fallback(tmp_path: Path) -> None:
     from serena_cangjie.detect import resolve_backend
 
-    sdk_exe = _make_fake_sdk(tmp_path / "sdk" / "cangjie")
-    explicit_cjls = _make_executable(tmp_path / "custom" / "cjls")
+    host_system = platform.system()
+    sdk_exe = _make_fake_sdk(tmp_path / "sdk" / "cangjie", system=host_system)
+    explicit_cjls = _make_executable(tmp_path / "custom" / ("cjls.exe" if host_system == "Windows" else "cjls"))
 
     res_lsp = resolve_backend(
         backend="auto",
@@ -157,7 +159,7 @@ def test_detect_explicit_ls_path_hits_or_errors_without_fallback(tmp_path: Path)
     assert res_cjls.executable == str(explicit_cjls)
     assert res_cjls.source == "ls_path"
 
-    missing = tmp_path / "does-not-exist" / "LSPServer"
+    missing = tmp_path / "does-not-exist" / ("LSPServer.exe" if host_system == "Windows" else "LSPServer")
     with pytest.raises(FileNotFoundError, match="ls_path"):
         resolve_backend(
             backend="auto",
@@ -231,21 +233,24 @@ def test_detect_auto_untrusted_prefers_cjls_and_fails_closed(tmp_path: Path) -> 
 def test_detect_env_precedence_multi_cangjie_path_and_envsetup_validation(tmp_path: Path) -> None:
     from serena_cangjie.detect import resolve_backend
 
+    host_system = platform.system()
+    sep = ";" if host_system == "Windows" else ":"
+
     sdk_home = tmp_path / "env_home"
-    sdk_home_exe = _make_fake_sdk(sdk_home, system="Linux")
+    sdk_home_exe = _make_fake_sdk(sdk_home, system=host_system)
 
     sdk_alt = tmp_path / "env_sdk_home"
-    sdk_alt_exe = _make_fake_sdk(sdk_alt, system="Linux")
+    sdk_alt_exe = _make_fake_sdk(sdk_alt, system=host_system)
 
     sdk_path_root = tmp_path / "env_cj_path_root"
-    sdk_path_exe = _make_fake_sdk(sdk_path_root, system="Linux")
+    sdk_path_exe = _make_fake_sdk(sdk_path_root, system=host_system)
     cj_path_child = sdk_path_root / "modules"
     cj_path_child.mkdir(parents=True)
     other_dir = tmp_path / "unrelated"
     other_dir.mkdir()
 
     sdk_no_envsetup = tmp_path / "broken_sdk"
-    _make_fake_sdk(sdk_no_envsetup, system="Linux", include_envsetup=False)
+    _make_fake_sdk(sdk_no_envsetup, system=host_system, include_envsetup=False)
 
     # 1. CANGJIE_HOME wins over CANGJIE_SDK_HOME and CANGJIE_PATH
     res1 = resolve_backend(
@@ -255,7 +260,7 @@ def test_detect_env_precedence_multi_cangjie_path_and_envsetup_validation(tmp_pa
             "CANGJIE_SDK_HOME": str(sdk_alt),
             "CANGJIE_PATH": str(cj_path_child),
         },
-        system="Linux",
+        system=host_system,
         homes=[tmp_path / "empty_home"],
         which_fn=lambda _: None,
     )
@@ -270,7 +275,7 @@ def test_detect_env_precedence_multi_cangjie_path_and_envsetup_validation(tmp_pa
             "CANGJIE_SDK_HOME": str(sdk_alt),
             "CANGJIE_PATH": str(cj_path_child),
         },
-        system="Linux",
+        system=host_system,
         homes=[tmp_path / "empty_home"],
         which_fn=lambda _: None,
     )
@@ -280,8 +285,8 @@ def test_detect_env_precedence_multi_cangjie_path_and_envsetup_validation(tmp_pa
     # 3. CANGJIE_PATH splits on platform separator and checks each entry's parent
     res3 = resolve_backend(
         backend="auto",
-        env={"CANGJIE_PATH": f"{other_dir}:{cj_path_child}"},
-        system="Linux",
+        env={"CANGJIE_PATH": f"{other_dir}{sep}{cj_path_child}"},
+        system=host_system,
         homes=[tmp_path / "empty_home"],
         which_fn=lambda _: None,
     )
@@ -349,6 +354,7 @@ def test_detect_common_dirs_falls_back_from_isolated_home_to_pw_dir(
 
     fake_pwd = types.SimpleNamespace(getpwuid=lambda _uid: types.SimpleNamespace(pw_dir=str(real_home)))
     monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
     with patch("serena_cangjie.detect.Path.home", return_value=isolated_home):
         homes = get_user_homes()
         assert homes == [isolated_home, real_home]
@@ -438,10 +444,13 @@ def test_detect_windows_paths_and_invalid_backend(tmp_path: Path) -> None:
 
 def test_doctor_cli_json_untrusted_and_invalid_ls_path(tmp_path: Path) -> None:
     sdk_root = tmp_path / "Library" / "Cangjie" / "sdk-ohos-1.2.1" / "cangjie"
-    sdk_exe = _make_fake_sdk(sdk_root, system="Darwin")
+    sdk_exe = _make_fake_sdk(sdk_root, system=platform.system())
     env = os.environ.copy()
     env["CANGJIE_HOME"] = str(sdk_root)
     env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env.pop("CANGJIE_SDK_HOME", None)
+    env.pop("CANGJIE_PATH", None)
 
     proc = subprocess.run(
         [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--json"],
@@ -474,7 +483,15 @@ def test_doctor_cli_json_untrusted_and_invalid_ls_path(tmp_path: Path) -> None:
 
     # Invalid --ls-path exits with code 1 and refuses silent fallback
     proc_missing = subprocess.run(
-        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--ls-path", "/nonexistent/LSPServer"],
+        [
+            sys.executable,
+            "-P",
+            "-m",
+            "serena_cangjie.cli",
+            "doctor",
+            "--ls-path",
+            str(tmp_path / "nonexistent" / "LSPServer"),
+        ],
         env=env,
         capture_output=True,
         text=True,

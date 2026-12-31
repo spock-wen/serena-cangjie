@@ -47,11 +47,12 @@ def test_build_lspserver_env_injects_platform_library_paths_without_dyld_overrid
     real_home = tmp_path / "real-home"
     fake_pwd = types.SimpleNamespace(getpwuid=lambda _uid: types.SimpleNamespace(pw_dir=str(real_home)))
     monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
 
     # Darwin: matches envsetup.sh — DYLD_FALLBACK_LIBRARY_PATH only, no DYLD_LIBRARY_PATH, no invented CANGJIE_PATH
     mac_sdk = tmp_path / "mac" / "cangjie"
     _make_fake_sdk(mac_sdk, system="Darwin")
-    old_sdk = tmp_path / "old"
+    old_sdk = "/opt/old-cangjie"
     mac_env = build_lspserver_env(
         mac_sdk,
         base_env={
@@ -150,6 +151,15 @@ def test_lspserver_macos_trampoline_security_stale_env_and_execvp(tmp_path: Path
     assert "SERENA_CANGJIE_DYLD_FALLBACK_LIBRARY_PATH" not in env_no_sdk
     assert "SERENA_CANGJIE_DYLD_LIBRARY_PATH" not in env_no_sdk
     assert cmd_no_sdk[1] == "-P"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="macOS/POSIX shebang + os.execvp trampoline subprocess test")
+def test_lspserver_macos_trampoline_subprocess_hijack_and_execvp(tmp_path: Path) -> None:
+    from serena_cangjie.detect import ResolvedBackend
+    from serena_cangjie.lspserver import build_lspserver_launch_spec
+
+    sdk = tmp_path / "sdk with spaces" / "cangjie"
+    _make_fake_sdk(sdk, system="Darwin")
 
     # Real subprocess CWD hijack defense + zero runpy RuntimeWarning + stale helper cleanup + bare command execvp
     hijack_dir = tmp_path / "untrusted repo's dir"
