@@ -449,6 +449,12 @@ def test_doctor_cli_json_untrusted_and_invalid_ls_path(tmp_path: Path) -> None:
     env["CANGJIE_HOME"] = str(sdk_root)
     env["HOME"] = str(tmp_path)
     env["USERPROFILE"] = str(tmp_path)
+    env["LOCALAPPDATA"] = str(tmp_path)
+    env["PATH"] = os.pathsep.join(
+        entry
+        for entry in env.get("PATH", "").split(os.pathsep)
+        if entry and not (Path(entry) / "cjls").exists() and not (Path(entry) / "cjls.exe").exists()
+    )
     env.pop("CANGJIE_SDK_HOME", None)
     env.pop("CANGJIE_PATH", None)
 
@@ -577,6 +583,12 @@ def test_doctor_untrusted_text_output_gives_actionable_next_steps(tmp_path: Path
     env["CANGJIE_HOME"] = str(sdk_root)
     env["HOME"] = str(tmp_path)
     env["USERPROFILE"] = str(tmp_path)
+    env["LOCALAPPDATA"] = str(tmp_path)
+    env["PATH"] = os.pathsep.join(
+        entry
+        for entry in env.get("PATH", "").split(os.pathsep)
+        if entry and not (Path(entry) / "cjls").exists() and not (Path(entry) / "cjls.exe").exists()
+    )
     env.pop("CANGJIE_SDK_HOME", None)
     env.pop("CANGJIE_PATH", None)
 

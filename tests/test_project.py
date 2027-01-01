@@ -1097,16 +1097,26 @@ def test_case_insensitive_read_simulates_case_sensitive_fs_and_blocks_traversal(
     escape_link = root / "src" / "escape"
     escape_link.symlink_to(outside)
 
-    # Simulate a strict case-sensitive OS filesystem (Linux) even when running on macOS APFS.
+    # Simulate a strict case-sensitive OS filesystem (Linux) even when running on macOS APFS
+    # or Windows NTFS (where Path.resolve() canonicalizes mismatched casing to disk case).
     orig_read_text = Path.read_text
+    orig_exists = Path.exists
+    orig_resolve = Path.resolve
+    root_parts = Path(os.path.normpath(str(root))).parts
 
     def _has_exact_case(path: Path) -> bool:
-        try:
-            rel = path.resolve(strict=False).relative_to(root)
-        except ValueError:
+        path_parts = Path(os.path.normpath(str(path))).parts
+        if len(path_parts) < len(root_parts):
+            return True
+        if os.name == "nt":
+            if tuple(p.casefold() for p in path_parts[: len(root_parts)]) != tuple(
+                p.casefold() for p in root_parts
+            ):
+                return True
+        elif path_parts[: len(root_parts)] != root_parts:
             return True
         cur = root
-        for part in rel.parts:
+        for part in path_parts[len(root_parts) :]:
             try:
                 entries = set(os.listdir(cur))
             except OSError:
@@ -1114,6 +1124,8 @@ def test_case_insensitive_read_simulates_case_sensitive_fs_and_blocks_traversal(
             if part not in entries:
                 return False
             cur = cur / part
+            if cur.is_symlink():
+                return True
         return True
 
     def _strict_read_text(self: Path, *args, **kwargs):
@@ -1121,15 +1133,19 @@ def test_case_insensitive_read_simulates_case_sensitive_fs_and_blocks_traversal(
             raise FileNotFoundError(str(self))
         return orig_read_text(self, *args, **kwargs)
 
-    orig_exists = Path.exists
-
-    def _strict_exists(self: Path, *, follow_symlinks: bool = True) -> bool:
+    def _strict_exists(self: Path, *args, **kwargs) -> bool:
         if not _has_exact_case(self):
             return False
-        return orig_exists(self, follow_symlinks=follow_symlinks)
+        return orig_exists(self, *args, **kwargs)
+
+    def _strict_resolve(self: Path, *args, **kwargs) -> Path:
+        if not _has_exact_case(self):
+            return Path(os.path.normpath(str(self)))
+        return orig_resolve(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", _strict_read_text)
     monkeypatch.setattr(Path, "exists", _strict_exists)
+    monkeypatch.setattr(Path, "resolve", _strict_resolve)
 
     fake_ls = MagicMock()
     fake_ls.repository_root_path = str(root)
@@ -1633,3 +1649,83 @@ def test_extract_file_scan_summary_matches_existing_helpers() -> None:
     assert ("fake.pkg", "Ignored") not in imported_keys
     assert ("raw.pkg", "Ignored") not in imported_keys
     assert find_explicit_import_edit_descriptors(src, "demo.model", "Point")
+
+
+def test_cross_platform_uri_and_path_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena_cangjie.lspserver import _is_within_root, _resolve_abs_path_str
+    from serena_cangjie.project import (
+        abs_path_from_uri,
+        path_to_file_uri,
+        rel_path_from_uri,
+    )
+
+    # (a) Windows URI drive letter uppercasing and round-trip matching under case_insensitive=False.
+    win_uri = path_to_file_uri(r"C:\Users\dev\a.cj", system="Windows")
+    assert win_uri == "file:///c%3A/Users/dev/a.cj"
+    assert abs_path_from_uri("file:///c%3A/Users/dev/a.cj") == "C:/Users/dev/a.cj"
+    assert abs_path_from_uri("file:///c%3A/Users/dev/a.cj") == _resolve_abs_path_str(r"C:\Users\dev\a.cj")
+    assert abs_path_from_uri("file:///c%3A/") == "C:/"
+    assert abs_path_from_uri("file:///c%3A/Users/dev/") == "C:/Users/dev"
+    assert abs_path_from_uri("file:///c%3A/Users/sub/../dev/a.cj") == "C:/Users/dev/a.cj"
+    assert (
+        rel_path_from_uri(
+            r"C:\Users\dev",
+            "file:///c%3A/Users/dev/a.cj",
+            case_insensitive=False,
+            system="Windows",
+        )
+        == "a.cj"
+    )
+    assert (
+        rel_path_from_uri(
+            "C:/",
+            "file:///c%3A/Users/dev/a.cj",
+            case_insensitive=False,
+            system="Windows",
+        )
+        == "Users/dev/a.cj"
+    )
+    assert _is_within_root(
+        abs_path_from_uri("file:///c%3A/Users/dev/a.cj"),
+        r"C:\Users\dev",
+        case_insensitive=False,
+    )
+
+    # (b) _resolve_abs_path_str folds .., strips trailing slash (keeping X:/), and uppercases drive.
+    assert (
+        _resolve_abs_path_str(r"C:\repo\engine\shared-test\..\shared\src\cell.cj")
+        == "C:/repo/engine/shared/src/cell.cj"
+    )
+    assert (
+        _resolve_abs_path_str(r"c:\repo\engine\shared-test\..\shared\src\cell.cj")
+        == "C:/repo/engine/shared/src/cell.cj"
+    )
+    assert _resolve_abs_path_str("c:/") == "C:/"
+    assert _resolve_abs_path_str(r"c:\Users\dev\\") == "C:/Users/dev"
+    assert _resolve_abs_path_str(r"\\server\share\a\..\b.cj") == "//server/share/b.cj"
+
+    # (c) Simulated Windows host (os.name == "nt") must not prepend drive letters to POSIX URIs/paths.
+    with monkeypatch.context() as m:
+        m.setattr(os, "name", "nt")
+        m.setattr(
+            Path,
+            "resolve",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("Path.resolve must not be called for POSIX paths when os.name == 'nt'")
+            ),
+        )
+        assert abs_path_from_uri("file://localhost/Users/dev/a.cj", system="Darwin") == "/Users/dev/a.cj"
+        assert abs_path_from_uri("file:///Users/dev/../other/a.cj", system="Linux") == "/Users/other/a.cj"
+        assert abs_path_from_uri("file:///", system="Linux") == "/"
+        assert abs_path_from_uri("file:////Users/dev/a.cj", system="Linux") == "//Users/dev/a.cj"
+        assert (
+            rel_path_from_uri("/Users/dev", "file:///Users/dev/src/a.cj", system="Linux")
+            == "src/a.cj"
+        )
+        assert (
+            rel_path_from_uri("/Users/dev", "file:///Users/dev/../other/a.cj", system="Linux")
+            is None
+        )
+        assert _resolve_abs_path_str("/Users/dev/sub/../a.cj") == "/Users/dev/a.cj"
+        assert _resolve_abs_path_str("//Users/dev/a.cj") == "//Users/dev/a.cj"
+        assert _resolve_abs_path_str("/") == "/"

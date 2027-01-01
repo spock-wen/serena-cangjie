@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import stat
@@ -1508,9 +1509,10 @@ def test_scan_project_files_caches_by_mtime_size_and_bypasses_open_buffers(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_abs_key, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
-    _make_fake_sdk(sdk, system="Darwin")
+    exe = _make_fake_sdk(sdk, system=platform.system())
     repo = (tmp_path / "cache_repo").resolve()
     (repo / "src" / "pkg").mkdir(parents=True)
     (repo / "src" / "app").mkdir(parents=True)
@@ -1531,10 +1533,13 @@ def test_scan_project_files_caches_by_mtime_size_and_bypasses_open_buffers(
     settings = SolidLSPSettings(
         solidlsp_dir=str(tmp_path / "solidlsp"),
         project_data_path=str(tmp_path / "proj_data"),
-        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(sdk / "tools" / "bin" / "LSPServer")}},
+        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(exe)}},
     )
     ls = CangjieLanguageServer(cfg, str(repo), settings)
     backend = ls._backend
+    unused_key = _norm_abs_key(
+        _resolve_abs_path_str(unused_file), case_insensitive=backend._case_insensitive
+    )
 
     read_calls: list[Path] = []
     orig_read_text = Path.read_text
@@ -1569,7 +1574,7 @@ def test_scan_project_files_caches_by_mtime_size_and_bypasses_open_buffers(
 
     # Open buffer overrides cached disk summary without touching cache
     buf_text = "package crepo.app\nimport crepo.pkg.Item\npublic func extra(): Int64 { return 1 }\n"
-    open_map = {str(unused_file): (str(unused_file), buf_text)}
+    open_map = {unused_key: (str(unused_file), buf_text)}
     dc3, cands3 = backend._scan_project_files("crepo.pkg", "Item", open_map)
     assert dc3 == 1
     assert len(cands3) == 2
@@ -1584,11 +1589,12 @@ def test_scan_project_files_caches_by_mtime_size_and_bypasses_open_buffers(
     assert len(cands4) == 2
 
     # Deleting file prunes cache entry
+    assert unused_key in backend._file_scan_cache
     unused_file.unlink()
     dc5, cands5 = backend._scan_project_files("crepo.pkg", "Item", {})
     assert dc5 == 1
     assert len(cands5) == 1
-    assert str(unused_file) not in backend._file_scan_cache
+    assert unused_key not in backend._file_scan_cache
 
 
 def test_lspserver_and_cjls_start_server_reset_state_and_fail_fast_on_crash() -> None:
@@ -1862,6 +1868,42 @@ def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
                 cur = parents.get(cur, 0)
         return None
 
+    def _force_kill_pid(pid: int) -> None:
+        if os.name == "nt":
+            proc = getattr(ls.server, "_process", None)
+            sub = getattr(proc, "process", None) or getattr(proc, "_process", None)
+            if sub is not None and getattr(sub, "pid", None) == pid and callable(getattr(sub, "kill", None)):
+                sub.kill()
+                return
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return
+        os.kill(pid, signal.SIGKILL)
+
+    def _pid_is_alive(pid: int) -> bool:
+        if os.name == "nt":
+            import csv
+
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"tasklist failed: {res.stderr or res.stdout}"
+            return any(len(row) >= 2 and row[1] == str(pid) for row in csv.reader(res.stdout.splitlines()))
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
     cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
     settings = SolidLSPSettings(
         solidlsp_dir=str(tmp_path / "solidlsp"),
@@ -1878,10 +1920,10 @@ def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
         ref_files1 = {r["relativePath"].replace(os.sep, "/") for r in refs1}
         assert "src/app/main.cj" in ref_files1
 
-        # 2. Kill our own child LSPServer process with SIGKILL and verify fast failure (<< 180s)
+        # 2. Force-kill our own child LSPServer process and verify fast failure (<< 180s)
         killed_pid = _own_lsp_pid()
         assert isinstance(killed_pid, int), "Expected live child LSPServer PID"
-        os.kill(killed_pid, signal.SIGKILL)
+        _force_kill_pid(killed_pid)
 
         t0 = time.monotonic()
         with pytest.raises((SolidLSPException, BrokenPipeError, ConnectionResetError, EOFError, OSError)):
@@ -1908,5 +1950,4 @@ def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
 
     assert _own_lsp_pid() is None
     for pid in (killed_pid, restarted_pid):
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        assert not _pid_is_alive(pid), f"Process {pid} is still alive"

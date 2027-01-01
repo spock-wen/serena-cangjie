@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import ntpath
 import os
 import platform
+import posixpath
 import re
 import tomllib
 from collections.abc import Iterable, Mapping
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import quote
 
@@ -128,6 +130,22 @@ def _normalize_windows_uri(raw: str) -> str:
     raise ValueError(f"Unsupported Windows path for file URI conversion: {raw!r}")
 
 
+def _normalize_windows_posix_path(raw: str) -> str:
+    """Normalize a Windows path string to POSIX form with ``..`` folded and uppercase drive."""
+    norm = PureWindowsPath(
+        ntpath.normpath(_strip_windows_extended_prefix(raw).replace("/", "\\"))
+    ).as_posix()
+    if _WINDOWS_DRIVE_RE.match(norm):
+        norm = norm[0].upper() + norm[1:]
+        if len(norm) > 3:
+            norm = norm.rstrip("/") or norm
+    elif _WINDOWS_DRIVE_ONLY_RE.match(norm):
+        norm = norm[0].upper() + norm[1:]
+    elif len(norm) > 1:
+        norm = norm.rstrip("/") or norm
+    return norm
+
+
 def abs_path_from_uri(
     uri: str,
     *,
@@ -149,19 +167,14 @@ def abs_path_from_uri(
 
     if is_win:
         if is_unc_netloc:
-            norm = PureWindowsPath(f"//{netloc}{decoded_path}").as_posix()
-        else:
-            stripped_path = decoded_path[1:] if looks_like_win_drive else decoded_path
-            norm = PureWindowsPath(_strip_windows_extended_prefix(stripped_path).replace("/", "\\")).as_posix()
-        if _WINDOWS_DRIVE_RE.match(norm):
-            if len(norm) > 3:
-                norm = norm.rstrip("/") or norm
-        elif len(norm) > 1:
-            norm = norm.rstrip("/") or norm
-        return norm
+            return _normalize_windows_posix_path(f"//{netloc}{decoded_path}")
+        stripped_path = decoded_path[1:] if looks_like_win_drive else decoded_path
+        return _normalize_windows_posix_path(stripped_path)
 
     if not decoded_path:
         return None
+    if os.name == "nt":
+        return posixpath.normpath(decoded_path)
     return str(Path(decoded_path).resolve(strict=False))
 
 
@@ -190,11 +203,11 @@ def rel_path_from_uri(
 
     if is_win:
         if is_unc_netloc:
-            uri_norm = PureWindowsPath(f"//{netloc}{decoded_path}").as_posix().rstrip("/")
+            uri_norm = _normalize_windows_posix_path(f"//{netloc}{decoded_path}").rstrip("/")
         else:
             stripped_path = decoded_path[1:] if looks_like_win_drive else decoded_path
-            uri_norm = PureWindowsPath(_strip_windows_extended_prefix(stripped_path).replace("/", "\\")).as_posix().rstrip("/")
-        root_norm = PureWindowsPath(_strip_windows_extended_prefix(root_raw).replace("/", "\\")).as_posix().rstrip("/")
+            uri_norm = _normalize_windows_posix_path(stripped_path).rstrip("/")
+        root_norm = _normalize_windows_posix_path(root_raw).rstrip("/")
         cmp_uri = uri_norm.lower() if effective_ci else uri_norm
         cmp_root = root_norm.lower() if effective_ci else root_norm
         if cmp_uri == cmp_root:
@@ -203,6 +216,15 @@ def rel_path_from_uri(
         if cmp_uri.startswith(prefix):
             return uri_norm[len(root_norm) + 1 :]
         return None
+
+    if os.name == "nt":
+        try:
+            rel = PurePosixPath(posixpath.normpath(decoded_path)).relative_to(
+                PurePosixPath(posixpath.normpath(root_raw))
+            )
+        except ValueError:
+            return None
+        return rel.as_posix()
 
     try:
         rel = Path(decoded_path).resolve(strict=False).relative_to(Path(root_raw).resolve(strict=False))

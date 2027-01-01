@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import posixpath
 import re
 import sys
 import threading
@@ -25,7 +26,7 @@ from .detect import MACRO_SECURITY_WARNING, ResolvedBackend, build_lspserver_env
 from .project import (
     _is_windows_path,
     _mask_comments_and_strings,
-    _strip_windows_extended_prefix,
+    _normalize_windows_posix_path,
     abs_path_from_uri,
     build_project_init_options,
     count_top_level_declarations,
@@ -34,7 +35,6 @@ from .project import (
     parse_package_declaration,
     path_to_file_uri,
 )
-from pathlib import PureWindowsPath
 
 if TYPE_CHECKING:
     from solidlsp import SolidLanguageServer
@@ -406,10 +406,9 @@ def _norm_abs_key(abs_path: str | Path, *, case_insensitive: bool) -> str:
 def _resolve_abs_path_str(raw: str | Path) -> str:
     text = str(raw)
     if _is_windows_path(text):
-        norm = PureWindowsPath(_strip_windows_extended_prefix(text).replace("/", "\\")).as_posix()
-        if len(norm) > 1 and not (len(norm) == 3 and norm[1:3] == ":/"):
-            norm = norm.rstrip("/") or norm
-        return norm
+        return _normalize_windows_posix_path(text)
+    if os.name == "nt" and text.startswith("/"):
+        return posixpath.normpath(text)
     return str(Path(text).resolve(strict=False))
 
 
@@ -1334,7 +1333,7 @@ class OfficialLspServerBackend:
                             "start": {"line": desc["line"], "character": desc["start"]},
                             "end": {"line": desc["line"], "character": desc["end"]},
                         },
-                        "absolutePath": cand_abs,
+                        "absolutePath": os.path.normpath(cand_abs),
                         "relativePath": rel_out,
                     }
                 )
