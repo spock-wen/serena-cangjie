@@ -1499,3 +1499,414 @@ def test_real_lspserver_symlink_project_root(
     assert _find_occurrences(app_file, "Tile")
     b_post = subprocess.run([cjpm_bin, "build"], cwd=real_dir, env=cjpm_env, capture_output=True, text=True, check=False)
     assert b_post.returncode == 0, f"build failed after symlink rename:\n{b_post.stdout}\n{b_post.stderr}"
+
+
+def test_scan_project_files_caches_by_mtime_size_and_bypasses_open_buffers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+
+    sdk = tmp_path / "cangjie"
+    _make_fake_sdk(sdk, system="Darwin")
+    repo = (tmp_path / "cache_repo").resolve()
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "src" / "app").mkdir(parents=True)
+    (repo / "cjpm.toml").write_text(
+        '[package]\nname = "crepo"\nversion = "0.1.0"\nsrc-dir = "src"\n', encoding="utf-8"
+    )
+    def_file = repo / "src" / "pkg" / "item.cj"
+    def_file.write_text("package crepo.pkg\npublic class Item {}\n", encoding="utf-8")
+    use_file = repo / "src" / "app" / "main.cj"
+    use_file.write_text(
+        "package crepo.app\nimport crepo.pkg.Item\npublic func make(): Item { return Item() }\n",
+        encoding="utf-8",
+    )
+    unused_file = repo / "src" / "app" / "other.cj"
+    unused_file.write_text("package crepo.app\npublic func nop(): Int64 { return 0 }\n", encoding="utf-8")
+
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(sdk / "tools" / "bin" / "LSPServer")}},
+    )
+    ls = CangjieLanguageServer(cfg, str(repo), settings)
+    backend = ls._backend
+
+    read_calls: list[Path] = []
+    orig_read_text = Path.read_text
+
+    def _counting_read_text(self: Path, *args, **kwargs):
+        if self.suffix == ".cj":
+            read_calls.append(self)
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+
+    # First scan populates summary cache
+    dc1, cands1 = backend._scan_project_files("crepo.pkg", "Item", {})
+    assert dc1 == 1
+    assert len(cands1) == 1
+    assert len(read_calls) >= 3
+
+    # Second scan with unchanged mtime_ns/size avoids reading non-matching files (other.cj, item.cj)
+    read_calls.clear()
+    dc2, cands2 = backend._scan_project_files("crepo.pkg", "Item", {})
+    assert dc2 == 1
+    assert len(cands2) == 1
+    assert unused_file not in read_calls
+    assert def_file not in read_calls
+
+    # Scan for absent symbol triggers ZERO .cj disk reads on cache hit
+    read_calls.clear()
+    dc_abs, cands_abs = backend._scan_project_files("crepo.pkg", "NoSuchSym", {})
+    assert dc_abs == 0
+    assert cands_abs == []
+    assert read_calls == []
+
+    # Open buffer overrides cached disk summary without touching cache
+    buf_text = "package crepo.app\nimport crepo.pkg.Item\npublic func extra(): Int64 { return 1 }\n"
+    open_map = {str(unused_file): (str(unused_file), buf_text)}
+    dc3, cands3 = backend._scan_project_files("crepo.pkg", "Item", open_map)
+    assert dc3 == 1
+    assert len(cands3) == 2
+
+    # Modifying file size/mtime invalidates cache entry
+    orig_write = unused_file.read_text(encoding="utf-8")
+    unused_file.write_text(orig_write + "// longer\nimport crepo.pkg.Item\n", encoding="utf-8")
+    st = unused_file.stat()
+    os.utime(unused_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    dc4, cands4 = backend._scan_project_files("crepo.pkg", "Item", {})
+    assert dc4 == 1
+    assert len(cands4) == 2
+
+    # Deleting file prunes cache entry
+    unused_file.unlink()
+    dc5, cands5 = backend._scan_project_files("crepo.pkg", "Item", {})
+    assert dc5 == 1
+    assert len(cands5) == 1
+    assert str(unused_file) not in backend._file_scan_cache
+
+
+def test_lspserver_and_cjls_start_server_reset_state_and_fail_fast_on_crash() -> None:
+    from solidlsp.ls_exceptions import SolidLSPException
+
+    from serena_cangjie.cjls import CjlsBackend
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+
+    # 1. OfficialLspServerBackend resets stale sync/discovery/cache state on restart
+    class DyingServer:
+        _request_timeout = 180.0
+        send = MagicMock()
+        notify = MagicMock()
+
+        def __init__(self, *, die_after: float | None = None, use_poll: bool = False) -> None:
+            self._handlers: dict[str, object] = {}
+            self._notifs: dict[str, object] = {}
+            self._alive = True
+            self._die_after = die_after
+            self._use_poll = use_poll
+            self._process = types.SimpleNamespace(poll=lambda: None if self._alive else -9) if use_poll else None
+
+        def is_running(self) -> bool:
+            return True if self._use_poll else self._alive
+
+        def on_request(self, method: str, fn):
+            self._handlers[method] = fn
+
+        def on_notification(self, method: str, fn):
+            self._notifs[method] = fn
+
+        def start(self):
+            if self._die_after is not None:
+                def _kill():
+                    time.sleep(self._die_after)
+                    self._alive = False
+                threading.Thread(target=_kill, daemon=True).start()
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = "/tmp/fake_repo"
+    fake_ls.config.is_project_trusted = True
+    fake_ls.config.ls_id = MagicMock(get_key=lambda: "cangjie")
+    fake_ls.custom_settings.settings = {}
+    lsp_backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock(executable="/fake/LSPServer"))
+
+    # Inject dirty state simulating an interrupted previous run
+    lsp_backend._active_tokens.add("stale-token")
+    lsp_backend._first_progress_seen.set()
+    lsp_backend._idle.clear()
+    lsp_backend._module_roots = [Path("/stale")]
+    lsp_backend._module_src_roots = [Path("/stale/src")]
+    lsp_backend._file_scan_cache["/stale/a.cj"] = (1, 2, "p", False, {}, frozenset())
+
+    srv_reset = DyingServer(die_after=None)
+    srv_reset.send.initialize.return_value = {"capabilities": {}}
+    fake_ls.server = srv_reset
+    fake_ls._create_initialize_params.return_value = {}
+    # Make progress begin+end arrive quickly during wait so we verify reset cleared stale token
+    orig_start = srv_reset.start
+
+    def _start_and_progress():
+        orig_start()
+        assert not lsp_backend._active_tokens
+        assert not lsp_backend._first_progress_seen.is_set()
+        assert lsp_backend._idle.is_set()
+        assert lsp_backend._module_roots is None
+        assert lsp_backend._module_src_roots == []
+        assert lsp_backend._file_scan_cache == {}
+
+        def _emit():
+            time.sleep(0.05)
+            srv_reset._notifs["$/progress"]({"token": "fresh", "value": {"kind": "begin"}})
+            time.sleep(0.05)
+            srv_reset._notifs["$/progress"]({"token": "fresh", "value": {"kind": "end"}})
+
+        threading.Thread(target=_emit, daemon=True).start()
+
+    srv_reset.start = _start_and_progress
+    lsp_backend.start_server()
+    assert lsp_backend._idle.is_set()
+    assert not lsp_backend._active_tokens
+
+    # 2. OfficialLspServerBackend fails fast during _first_progress_seen wait
+    srv_die_early = DyingServer(die_after=0.1, use_poll=True)
+    srv_die_early.send.initialize.return_value = {"capabilities": {}}
+    fake_ls.server = srv_die_early
+    t0 = time.monotonic()
+    with pytest.raises(SolidLSPException) as exc_early:
+        lsp_backend.start_server()
+    assert time.monotonic() - t0 < 1.5
+    assert exc_early.value.is_language_server_terminated()
+
+    # 3. OfficialLspServerBackend fails fast during _idle wait (crash mid-indexing)
+    srv_die_idle = DyingServer(die_after=None)
+    srv_die_idle.send.initialize.return_value = {"capabilities": {}}
+    fake_ls.server = srv_die_idle
+
+    def _start_mid_crash():
+        def _emit():
+            time.sleep(0.05)
+            srv_die_idle._notifs["$/progress"]({"token": "idx-1", "value": {"kind": "begin"}})
+            time.sleep(0.1)
+            srv_die_idle._alive = False
+
+        threading.Thread(target=_emit, daemon=True).start()
+
+    srv_die_idle.start = _start_mid_crash
+    t0 = time.monotonic()
+    with pytest.raises(SolidLSPException) as exc_idle:
+        lsp_backend.start_server()
+    assert time.monotonic() - t0 < 1.5
+    assert exc_idle.value.is_language_server_terminated()
+
+    # 4. CjlsBackend resets _loaded on restart and fails fast on crash
+    fake_cjls_ls = MagicMock()
+    fake_cjls_ls.config.ls_id = MagicMock(get_key=lambda: "cangjie")
+    fake_cjls_ls._create_initialize_params.return_value = {}
+    cjls_backend = CjlsBackend(fake_cjls_ls, resolved=MagicMock(executable="/fake/cjls"))
+    cjls_backend._loaded.set()  # stale loaded flag from previous run
+
+    srv_cjls_die = DyingServer(die_after=0.1)
+    srv_cjls_die.send.initialize.return_value = {"capabilities": {}}
+    fake_cjls_ls.server = srv_cjls_die
+    t0 = time.monotonic()
+    with pytest.raises(SolidLSPException) as exc_cjls:
+        cjls_backend.start_server()
+    assert not cjls_backend._loaded.is_set()
+    assert time.monotonic() - t0 < 1.5
+    assert exc_cjls.value.is_language_server_terminated()
+
+
+def test_lspserver_propagates_termination_errors_instead_of_swallowing(tmp_path: Path) -> None:
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.ls_process import LanguageServerTerminatedException
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+
+    repo = tmp_path.resolve()
+    (repo / "src").mkdir()
+    src_file = repo / "src" / "a.cj"
+    src_file.write_text("package demo\npublic func foo(): Int64 { return 1 }\n", encoding="utf-8")
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(repo)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.custom_settings.settings = {}
+    fake_ls.is_running.return_value = True
+    fake_ls.server = MagicMock(_process=None)
+    fake_ls.server.is_running.return_value = True
+
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock(executable="/fake/LSPServer"))
+    ls_id = MagicMock(get_key=lambda: "cangjie")
+    term_exc = SolidLSPException(
+        "Error processing request",
+        cause=LanguageServerTerminatedException("killed", ls_id),
+    )
+
+    for exc in (term_exc, BrokenPipeError("broken"), ConnectionResetError("reset"), EOFError("eof")):
+        fake_ls.request_definition.side_effect = exc
+        with pytest.raises(type(exc)):
+            backend._safe_request_definition("src/a.cj", 1, 12)
+
+    # When server is already stopped, _safe_request_definition fails fast with terminated SolidLSPException
+    fake_ls.is_running.return_value = False
+    fake_ls.request_definition.side_effect = AssertionError("must not call dead server")
+    with pytest.raises(SolidLSPException) as dead_exc:
+        backend._safe_request_definition("src/a.cj", 1, 12)
+    assert dead_exc.value.is_language_server_terminated()
+
+    # Non-termination error raised when server dies mid-call must still propagate
+    def _die_mid_call(*_args, **_kwargs):
+        fake_ls.is_running.return_value = False
+        raise RuntimeError("generic failure after death")
+
+    fake_ls.is_running.return_value = True
+    fake_ls.request_definition.side_effect = _die_mid_call
+    with pytest.raises(RuntimeError, match="generic failure after death"):
+        backend._safe_request_definition("src/a.cj", 1, 12)
+
+    # Non-termination error when server IS running is still handled gracefully
+    fake_ls.is_running.return_value = True
+    fake_ls.request_definition.side_effect = RuntimeError("transient error")
+    assert backend._safe_request_definition("src/a.cj", 1, 12) == []
+
+    # _resolve_import_target_info propagates termination during request_document_symbols
+    fake_ls.request_definition.side_effect = None
+    fake_ls.request_definition.return_value = [
+        {
+            "absolutePath": str(src_file),
+            "relativePath": "src/a.cj",
+            "range": {"start": {"line": 1, "character": 12}},
+        }
+    ]
+    fake_ls.request_document_symbols.side_effect = term_exc
+    with pytest.raises(SolidLSPException):
+        backend._resolve_import_target_info("src/a.cj", 1, 12, {})
+
+
+@pytest.mark.integration
+def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import signal
+
+    from solidlsp import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID
+    from serena_cangjie.detect import resolve_backend
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+
+    proj = (tmp_path / "restart_proj").resolve()
+    (proj / "src" / "model").mkdir(parents=True)
+    (proj / "src" / "app").mkdir(parents=True)
+    (proj / "cjpm.toml").write_text(
+        '[package]\n  cjc-version = "1.2.1"\n  name = "rproj"\n  output-type = "executable"\n  src-dir = "src"\n  version = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (proj / "src" / "model" / "node.cj").write_text(
+        "package rproj.model\n\npublic class Node {\n    public let id: Int64\n    public init(id: Int64) { this.id = id }\n}\n",
+        encoding="utf-8",
+    )
+    (proj / "src" / "app" / "main.cj").write_text(
+        "package rproj.app\n\nimport rproj.model.Node\n\npublic func makeNode(): Node { return Node(1) }\n",
+        encoding="utf-8",
+    )
+    (proj / "src" / "main.cj").write_text(
+        "package rproj\n\nimport rproj.app.makeNode\n\nmain(): Int64 { let _ = makeNode(); return 0 }\n",
+        encoding="utf-8",
+    )
+
+    # Resolve our own child LSPServer PID directly via SolidLSP's ManagedSubprocess so concurrent processes are untouched
+    def _own_lsp_pid() -> int | None:
+        proc = getattr(ls.server, "_process", None)
+        if proc is None:
+            return None
+        sub = getattr(proc, "process", None) or getattr(proc, "_process", None)
+        pid = getattr(sub, "pid", None) or getattr(proc, "pid", None)
+        if isinstance(pid, int):
+            return pid
+        # Fallback: find LSPServer whose parent chain reaches os.getpid()
+        if os.name == "nt":
+            return None
+        ps = subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True, text=True, check=False)
+        parents: dict[int, int] = {}
+        lsp_candidates: list[int] = []
+        for line in ps.stdout.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                p, pp, comm = int(parts[0]), int(parts[1]), parts[2]
+                parents[p] = pp
+                if comm.endswith("LSPServer"):
+                    lsp_candidates.append(p)
+        me = os.getpid()
+        for cand in lsp_candidates:
+            cur = cand
+            seen: set[int] = set()
+            while cur and cur not in seen:
+                if cur == me:
+                    return cand
+                seen.add(cur)
+                cur = parents.get(cur, 0)
+        return None
+
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver"}},
+    )
+    ls = SolidLanguageServer.create(cfg, str(proj), timeout=60.0, solidlsp_settings=settings)
+    ls.start()
+    try:
+        # 1. Cross-package definition & references before crash
+        defs1 = ls.request_definition("src/app/main.cj", 4, 24)
+        assert defs1 and defs1[0]["relativePath"].replace(os.sep, "/") == "src/model/node.cj"
+        refs1 = ls.request_references("src/model/node.cj", 2, 13)
+        ref_files1 = {r["relativePath"].replace(os.sep, "/") for r in refs1}
+        assert "src/app/main.cj" in ref_files1
+
+        # 2. Kill our own child LSPServer process with SIGKILL and verify fast failure (<< 180s)
+        killed_pid = _own_lsp_pid()
+        assert isinstance(killed_pid, int), "Expected live child LSPServer PID"
+        os.kill(killed_pid, signal.SIGKILL)
+
+        t0 = time.monotonic()
+        with pytest.raises((SolidLSPException, BrokenPipeError, ConnectionResetError, EOFError, OSError)):
+            ls.request_definition("src/app/main.cj", 4, 24)
+        crash_detect_s = time.monotonic() - t0
+        assert crash_detect_s < 5.0, f"Crash detection took too long: {crash_detect_s:.2f}s"
+
+        # 3. Clean stop + start restarts LSPServer and restores cross-package navigation
+        ls.stop()
+        ls.start()
+        restarted_pid = _own_lsp_pid()
+        assert isinstance(restarted_pid, int) and restarted_pid != killed_pid
+
+        defs2 = ls.request_definition("src/app/main.cj", 4, 24)
+        assert defs2 and defs2[0]["relativePath"].replace(os.sep, "/") == "src/model/node.cj"
+        refs2 = ls.request_references("src/model/node.cj", 2, 13)
+        ref_pos2 = {
+            (r["relativePath"].replace(os.sep, "/"), r["range"]["start"]["line"], r["range"]["start"]["character"])
+            for r in refs2
+        }
+        assert ("src/app/main.cj", 2, 19) in ref_pos2
+    finally:
+        ls.stop()
+
+    assert _own_lsp_pid() is None
+    for pid in (killed_pid, restarted_pid):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)

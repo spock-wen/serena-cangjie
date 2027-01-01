@@ -123,7 +123,11 @@ class CjlsBackend:
         return params
 
     def start_server(self) -> None:
+        from .lspserver import _wait_event_while_running
+
         server = self._ls.server
+        # Clear stale load state so stop()/start() restarts wait for fresh cjls indexing.
+        self._loaded.clear()
 
         def _noop(_params: Any) -> None:
             return None
@@ -163,7 +167,13 @@ class CjlsBackend:
         server.notify.initialized({})
 
         load_timeout = resolve_load_timeout(getattr(server, "_request_timeout", None))
-        if not self._loaded.wait(timeout=load_timeout):
+        if not _wait_event_while_running(
+            self._loaded,
+            server,
+            self._ls,
+            load_timeout,
+            "cjls",
+        ):
             raise TimeoutError(
                 f"Timed out after {load_timeout:.2f}s waiting for cjls $/progress '{CJLS_LOAD_TOKEN_PREFIX}*' end notification."
             )

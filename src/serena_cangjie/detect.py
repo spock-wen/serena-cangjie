@@ -16,6 +16,7 @@ BackendKind = Literal["lspserver", "cjls"]
 VALID_BACKENDS = ("auto", "lspserver", "cjls")
 
 CJLS_RELEASE_URL = "https://github.com/ide4cj/cjls/releases/tag/v0.6.0"
+OFFICIAL_SDK_DOWNLOAD_URL = "https://cangjie-lang.cn/download"
 _SEMVER_RE = re.compile(r"(?<!\d)(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?")
 
 MACRO_SECURITY_WARNING = (
@@ -326,33 +327,60 @@ def _detect_cjls(
     return None
 
 
+def _build_platform_env_steps(system: str | None) -> list[str]:
+    posix_line = '  - macOS / Linux: export CANGJIE_HOME="<path-to-cangjie>"'
+    win_line = '  - Windows PowerShell: $env:CANGJIE_HOME = "<path-to-cangjie>"'
+    if system == "Windows":
+        return [win_line, posix_line]
+    return [posix_line, win_line]
+
+
 def _build_missing_error(
     backend: str,
     searched_lsp: Sequence[str],
     searched_cjls: Sequence[str],
     *,
     untrusted_auto: bool = False,
+    system: str | None = None,
 ) -> str:
     if untrusted_auto:
         lines = [
-            "Refusing to auto-select official Cangjie LSPServer for an untrusted repository "
+            "Cannot start automatically on an untrusted repository: no cjls binary was found "
             "(fail-closed because is_project_trusted=False).",
+            "Why: Official Cangjie LSPServer always executes macros, so serena-cangjie refuses "
+            "to auto-start it on untrusted projects.",
             f"Reason: {MACRO_SECURITY_WARNING}",
-            "To opt in explicitly despite macro execution risk, set "
+            "Next steps:",
+            "  1. Install cjls manually for untrusted repositories (see cjls note below), "
+            'or configure ls_specific_settings.cangjie.ls_path.',
+            f"  2. If you want official LSPServer on trusted projects, download it from "
+            f"{OFFICIAL_SDK_DOWNLOAD_URL} and set:",
+            *_build_platform_env_steps(system),
+            "  3. Only if you explicitly accept macro execution risk on this repository, set "
             'ls_specific_settings.cangjie.backend: "lspserver".',
+            "  4. Verify your setup with: serena-cangjie doctor",
         ]
     else:
-        lines = [f"No Cangjie language server found for backend='{backend}'."]
-    if searched_lsp:
-        lines.append("Searched official LSPServer locations:")
-        lines.extend(f"  - {item}" for item in searched_lsp)
-        lines.append("Install the official Cangjie SDK and set CANGJIE_HOME or ls_specific_settings.cangjie.ls_path.")
-    if searched_cjls:
-        lines.append("Searched cjls locations:")
-        lines.extend(f"  - {item}" for item in searched_cjls)
+        lines = [
+            f"No usable Cangjie language server was found (requested backend='{backend}').",
+            "Why: The official Cangjie SDK (providing LSPServer) was not detected"
+            + (" and no cjls fallback binary was found." if backend == "auto" else "."),
+            "Next steps:",
+            f"  1. Download the official Cangjie SDK from {OFFICIAL_SDK_DOWNLOAD_URL}.",
+            "  2. Point CANGJIE_HOME to the extracted SDK directory (containing envsetup.sh or envsetup.bat):",
+            *_build_platform_env_steps(system),
+            "  3. Or specify the executable path directly via ls_specific_settings.cangjie.ls_path.",
+            "  4. Verify your setup with: serena-cangjie doctor",
+        ]
     lines.append(CJLS_INSTALL_GUIDANCE)
     if not untrusted_auto:
         lines.append(f"Security note: {MACRO_SECURITY_WARNING}")
+    if searched_lsp:
+        lines.append("Searched official LSPServer locations:")
+        lines.extend(f"  - {item}" for item in searched_lsp)
+    if searched_cjls:
+        lines.append("Searched cjls locations:")
+        lines.extend(f"  - {item}" for item in searched_cjls)
     return "\n".join(lines)
 
 
@@ -430,7 +458,13 @@ def resolve_backend(
         if hit is not None:
             return hit
         raise FileNotFoundError(
-            _build_missing_error(effective_backend, searched_lsp, searched_cjls, untrusted_auto=True)
+            _build_missing_error(
+                effective_backend,
+                searched_lsp,
+                searched_cjls,
+                untrusted_auto=True,
+                system=effective_system,
+            )
         )
 
     if effective_backend in ("auto", "lspserver"):
@@ -438,14 +472,18 @@ def resolve_backend(
         if hit is not None:
             return hit
         if effective_backend == "lspserver":
-            raise FileNotFoundError(_build_missing_error(effective_backend, searched_lsp, searched_cjls))
+            raise FileNotFoundError(
+                _build_missing_error(effective_backend, searched_lsp, searched_cjls, system=effective_system)
+            )
 
     if effective_backend in ("auto", "cjls"):
         hit = _detect_cjls(effective_system, effective_homes, which_fn, searched_cjls)
         if hit is not None:
             return hit
 
-    raise FileNotFoundError(_build_missing_error(effective_backend, searched_lsp, searched_cjls))
+    raise FileNotFoundError(
+        _build_missing_error(effective_backend, searched_lsp, searched_cjls, system=effective_system)
+    )
 
 
 def probe_environment(

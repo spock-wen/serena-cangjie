@@ -8,6 +8,7 @@ import platform
 import re
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,8 @@ from solidlsp.dependency_provider import (
     LanguageServerDependencyProvider,
     LanguageServerDependencyProviderSinglePath,
 )
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_process import LanguageServerTerminatedException
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 
 from .detect import MACRO_SECURITY_WARNING, ResolvedBackend, build_lspserver_env
@@ -26,6 +29,7 @@ from .project import (
     abs_path_from_uri,
     build_project_init_options,
     count_top_level_declarations,
+    extract_file_scan_summary,
     find_explicit_import_edit_descriptors,
     parse_package_declaration,
     path_to_file_uri,
@@ -41,6 +45,7 @@ _ENV_DYLD_FALLBACK = "SERENA_CANGJIE_DYLD_FALLBACK_LIBRARY_PATH"
 _ENV_DYLD_LIBRARY = "SERENA_CANGJIE_DYLD_LIBRARY_PATH"
 _PROGRESS_BEGIN_TIMEOUT = 2.0
 _DEFAULT_PROGRESS_IDLE_TIMEOUT = 180.0
+_PROCESS_POLL_INTERVAL = 0.2
 _INIT_OPTION_KEYS = (
     "modulesHomeOption",
     "stdLibPathOption",
@@ -137,6 +142,89 @@ def _resolve_progress_timeout(request_timeout: float | None) -> float:
     if request_timeout is None:
         return _DEFAULT_PROGRESS_IDLE_TIMEOUT
     return min(float(request_timeout), _DEFAULT_PROGRESS_IDLE_TIMEOUT)
+
+
+def _is_server_alive(server: Any) -> bool:
+    """Return False if ``server`` explicitly reports dead or its subprocess already exited."""
+    is_running_fn = getattr(server, "is_running", None)
+    if callable(is_running_fn) and not is_running_fn():
+        return False
+    proc = getattr(server, "_process", None)
+    poll_fn = getattr(proc, "poll", None) if proc is not None else None
+    if callable(poll_fn):
+        rc = poll_fn()
+        if isinstance(rc, int) and not isinstance(rc, bool):
+            return False
+    return True
+
+
+def _is_ls_alive(ls: Any) -> bool:
+    """Return False if ``ls`` or its underlying server process is no longer alive."""
+    is_running_fn = getattr(ls, "is_running", None)
+    if callable(is_running_fn) and not is_running_fn():
+        return False
+    inner_server = getattr(ls, "server", None)
+    if inner_server is not None and inner_server is not ls:
+        return _is_server_alive(inner_server)
+    return True
+
+
+def _make_terminated_exception(ls: Any, message: str) -> SolidLSPException:
+    ls_cfg = getattr(ls, "config", None)
+    ls_id = getattr(ls_cfg, "ls_id", None) if ls_cfg is not None else getattr(ls, "ls_id", None)
+    return SolidLSPException(message, cause=LanguageServerTerminatedException(message, ls_id))
+
+
+def _is_server_terminated_error(ls: Any, exc: BaseException) -> bool:
+    """Return True when ``exc`` reflects a terminated/broken language server connection."""
+    if not _is_ls_alive(ls):
+        return True
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(
+            cur,
+            (
+                LanguageServerTerminatedException,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                EOFError,
+            ),
+        ):
+            return True
+        if isinstance(cur, SolidLSPException) and cur.is_language_server_terminated():
+            return True
+        next_cause = getattr(cur, "cause", None)
+        if isinstance(next_cause, BaseException):
+            cur = next_cause
+            continue
+        cur = cur.__cause__
+    return False
+
+
+def _wait_event_while_running(
+    event: threading.Event,
+    server: Any,
+    ls: Any,
+    timeout: float,
+    label: str,
+    *,
+    poll_interval: float = _PROCESS_POLL_INTERVAL,
+) -> bool:
+    """Wait for ``event`` up to ``timeout`` seconds, failing fast if ``server`` dies."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if event.is_set():
+            return True
+        if not _is_server_alive(server):
+            raise _make_terminated_exception(ls, f"{label} exited unexpectedly during startup indexing.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return event.is_set()
+        if event.wait(timeout=min(poll_interval, remaining)):
+            return True
 
 
 def _u16_col_to_char_idx(line_str: str, u16_col: int) -> int:
@@ -325,20 +413,12 @@ def _resolve_abs_path_str(raw: str | Path) -> str:
     return str(Path(text).resolve(strict=False))
 
 
-def _relative_parts_within_root(
-    abs_path: str | Path,
-    root_path: str | Path,
-    *,
-    case_insensitive: bool,
+def _relative_parts_from_resolved(
+    raw_abs: str,
+    cmp_abs: str,
+    raw_root: str,
+    cmp_root: str,
 ) -> tuple[str, ...] | None:
-    raw_abs = _resolve_abs_path_str(abs_path).replace("\\", "/")
-    raw_root = _resolve_abs_path_str(root_path).replace("\\", "/")
-    if len(raw_abs) > 1 and not (len(raw_abs) == 3 and raw_abs[1:3] == ":/"):
-        raw_abs = raw_abs.rstrip("/") or "/"
-    if len(raw_root) > 1 and not (len(raw_root) == 3 and raw_root[1:3] == ":/"):
-        raw_root = raw_root.rstrip("/") or "/"
-    cmp_abs = raw_abs.casefold() if case_insensitive else raw_abs
-    cmp_root = raw_root.casefold() if case_insensitive else raw_root
     if cmp_abs == cmp_root:
         return ()
     if cmp_root == "/" or (len(cmp_root) == 3 and cmp_root[1:3] == ":/"):
@@ -351,6 +431,26 @@ def _relative_parts_within_root(
             return None
         tail = raw_abs[len(raw_root) + 1 :]
     return tuple(seg for seg in tail.split("/") if seg)
+
+
+def _norm_resolved_str(raw_resolved: str) -> str:
+    norm = raw_resolved.replace("\\", "/")
+    if len(norm) > 1 and not (len(norm) == 3 and norm[1:3] == ":/"):
+        norm = norm.rstrip("/") or "/"
+    return norm
+
+
+def _relative_parts_within_root(
+    abs_path: str | Path,
+    root_path: str | Path,
+    *,
+    case_insensitive: bool,
+) -> tuple[str, ...] | None:
+    raw_abs = _norm_resolved_str(_resolve_abs_path_str(abs_path))
+    raw_root = _norm_resolved_str(_resolve_abs_path_str(root_path))
+    cmp_abs = raw_abs.casefold() if case_insensitive else raw_abs
+    cmp_root = raw_root.casefold() if case_insensitive else raw_root
+    return _relative_parts_from_resolved(raw_abs, cmp_abs, raw_root, cmp_root)
 
 
 def _is_within_root(
@@ -495,15 +595,15 @@ def _extract_decl_header_at(text: str, line: int, u16_col: int) -> tuple[str | N
 
 def _is_line_private_decl(text: str, line: int, u16_col: int) -> bool:
     _ident, kw, is_private, _depth = _extract_decl_header_at(text, line, u16_col)
-    if kw is not None and is_private:
-        return True
+    if kw is not None:
+        return is_private
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     masked_lines = _mask_comments_and_strings(norm).split("\n")
     orig_lines = norm.split("\n")
     if line < 0 or line >= len(masked_lines):
         return False
     char_idx = _u16_col_to_char_idx(orig_lines[line], u16_col)
-    prefix = masked_lines[line][:char_idx]
+    prefix = masked_lines[line][:char_idx].rsplit(";", 1)[-1]
     return bool(re.search(r"\bprivate\b", prefix))
 
 
@@ -572,6 +672,11 @@ class OfficialLspServerBackend:
         self._idle.set()
         self._module_roots: list[Path] | None = None
         self._module_src_roots: list[Path] = []
+        self._allowed_roots_cache_key: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
+        self._allowed_roots_cache: list[tuple[Path, str, str]] = []
+        self._file_scan_cache: dict[
+            str, tuple[int, int, str | None, bool, dict[str, int], frozenset[tuple[str, str]]]
+        ] = {}
 
         if not ls.config.is_project_trusted:
             log.warning(MACRO_SECURITY_WARNING)
@@ -684,6 +789,8 @@ class OfficialLspServerBackend:
 
         self._module_roots = mod_roots
         self._module_src_roots = src_roots
+        self._allowed_roots_cache_key = None
+        self._allowed_roots_cache = []
 
     def _ensure_module_roots_loaded(self) -> tuple[list[Path], list[Path]]:
         if self._module_roots is None:
@@ -701,53 +808,72 @@ class OfficialLspServerBackend:
             self._record_module_roots_from_init_options(init_opts)
         return self._module_roots or [], self._module_src_roots
 
-    def _get_allowed_roots(self) -> list[Path]:
+    def _get_allowed_roots_entries(self) -> list[tuple[Path, str, str]]:
         mod_roots, src_roots = self._ensure_module_roots_loaded()
-        repo_root = Path(_resolve_abs_path_str(self._ls.repository_root_path))
-        dedup: list[Path] = []
+        repo_raw = str(self._ls.repository_root_path)
+        cache_key = (
+            repo_raw,
+            tuple(str(p) for p in mod_roots),
+            tuple(str(p) for p in src_roots),
+        )
+        if self._allowed_roots_cache_key == cache_key and self._allowed_roots_cache:
+            return self._allowed_roots_cache
+
+        repo_root = Path(_resolve_abs_path_str(repo_raw))
+        dedup: list[tuple[Path, str, str]] = []
         seen: set[str] = set()
         for candidate in (repo_root, *mod_roots, *src_roots):
-            resolved = Path(_resolve_abs_path_str(candidate))
-            key = _norm_abs_key(resolved, case_insensitive=self._case_insensitive)
-            if key not in seen:
-                seen.add(key)
-                dedup.append(resolved)
+            resolved_str = _norm_resolved_str(_resolve_abs_path_str(candidate))
+            cmp_key = resolved_str.casefold() if self._case_insensitive else resolved_str
+            if cmp_key not in seen:
+                seen.add(cmp_key)
+                dedup.append((Path(resolved_str), resolved_str, cmp_key))
         # Longest-prefix-first so nested roots match their tightest boundary.
-        dedup.sort(key=lambda p: len(str(p)), reverse=True)
+        dedup.sort(key=lambda item: len(item[1]), reverse=True)
+        self._allowed_roots_cache_key = cache_key
+        self._allowed_roots_cache = dedup
         return dedup
+
+    def _get_allowed_roots(self) -> list[Path]:
+        return [entry[0] for entry in self._get_allowed_roots_entries()]
 
     def _get_extra_scan_roots(self) -> list[Path]:
         mod_roots, src_roots = self._ensure_module_roots_loaded()
-        repo_root = Path(_resolve_abs_path_str(self._ls.repository_root_path))
-        candidates: list[Path] = []
+        repo_root_str = _norm_resolved_str(_resolve_abs_path_str(self._ls.repository_root_path))
+        repo_root_cmp = repo_root_str.casefold() if self._case_insensitive else repo_root_str
+        candidates: list[tuple[Path, str, str]] = []
         seen: set[str] = set()
         for candidate in (*mod_roots, *src_roots):
-            resolved = Path(_resolve_abs_path_str(candidate))
-            key = _norm_abs_key(resolved, case_insensitive=self._case_insensitive)
+            resolved_str = _norm_resolved_str(_resolve_abs_path_str(candidate))
+            key = resolved_str.casefold() if self._case_insensitive else resolved_str
             if key in seen:
                 continue
-            if _is_within_root(resolved, repo_root, case_insensitive=self._case_insensitive):
+            if _relative_parts_from_resolved(resolved_str, key, repo_root_str, repo_root_cmp) is not None:
                 continue
+            resolved = Path(resolved_str)
             if not resolved.is_dir():
                 continue
             seen.add(key)
-            candidates.append(resolved)
+            candidates.append((resolved, resolved_str, key))
         # Shortest-first so a parent module root subsumes its own nested src_path.
-        candidates.sort(key=lambda p: len(str(p)))
-        kept: list[Path] = []
-        for cand in candidates:
-            if any(_is_within_root(cand, parent, case_insensitive=self._case_insensitive) for parent in kept):
+        candidates.sort(key=lambda item: len(item[1]))
+        kept: list[tuple[Path, str, str]] = []
+        for cand_path, cand_str, cand_key in candidates:
+            if any(
+                _relative_parts_from_resolved(cand_str, cand_key, parent_str, parent_key) is not None
+                for _parent_path, parent_str, parent_key in kept
+            ):
                 continue
-            kept.append(cand)
-        return kept
+            kept.append((cand_path, cand_str, cand_key))
+        return [item[0] for item in kept]
 
     def _match_allowed_root(self, abs_path: str | Path) -> tuple[Path, tuple[str, ...]] | None:
-        for allowed in self._get_allowed_roots():
-            rel_parts = _relative_parts_within_root(
-                abs_path, allowed, case_insensitive=self._case_insensitive
-            )
+        raw_abs = _norm_resolved_str(_resolve_abs_path_str(abs_path))
+        cmp_abs = raw_abs.casefold() if self._case_insensitive else raw_abs
+        for allowed_path, allowed_raw, allowed_cmp in self._get_allowed_roots_entries():
+            rel_parts = _relative_parts_from_resolved(raw_abs, cmp_abs, allowed_raw, allowed_cmp)
             if rel_parts is not None:
-                return allowed, rel_parts
+                return allowed_path, rel_parts
         return None
 
     def _is_in_allowed_roots(self, abs_path: str | Path) -> bool:
@@ -792,6 +918,16 @@ class OfficialLspServerBackend:
 
     def start_server(self) -> None:
         server = self._ls.server
+        # Reset sync, discovery, and file-scan cache state so stop()/start() restarts cleanly.
+        with self._progress_lock:
+            self._active_tokens.clear()
+            self._first_progress_seen.clear()
+            self._idle.set()
+        self._module_roots = None
+        self._module_src_roots = []
+        self._allowed_roots_cache_key = None
+        self._allowed_roots_cache = []
+        self._file_scan_cache.clear()
 
         def _noop(_params: Any) -> None:
             return None
@@ -838,9 +974,21 @@ class OfficialLspServerBackend:
         log.info("LSPServer capabilities: %s", sorted(capabilities.keys()))
         server.notify.initialized({})
 
-        if self._first_progress_seen.wait(timeout=_PROGRESS_BEGIN_TIMEOUT):
+        if _wait_event_while_running(
+            self._first_progress_seen,
+            server,
+            self._ls,
+            _PROGRESS_BEGIN_TIMEOUT,
+            "Official Cangjie LSPServer",
+        ):
             wait_timeout = _resolve_progress_timeout(getattr(server, "_request_timeout", None))
-            if not self._idle.wait(timeout=wait_timeout):
+            if not _wait_event_while_running(
+                self._idle,
+                server,
+                self._ls,
+                wait_timeout,
+                "Official Cangjie LSPServer",
+            ):
                 log.warning(
                     "LSPServer did not complete initial indexing progress within %.1fs; proceeding anyway",
                     wait_timeout,
@@ -915,9 +1063,15 @@ class OfficialLspServerBackend:
             return False
 
     def _safe_request_definition(self, rel_path: str, line: int, column: int) -> list[Any]:
+        if not _is_ls_alive(self._ls):
+            raise _make_terminated_exception(
+                self._ls, "Official Cangjie LSPServer is not running during definition lookup."
+            )
         try:
             defs = self._ls.request_definition(rel_path, line, column)
         except Exception as exc:
+            if _is_server_terminated_error(self._ls, exc):
+                raise
             log.warning("request_definition failed for %s:%d:%d during import sync: %s", rel_path, line, column, exc)
             return []
         return defs if isinstance(defs, list) else []
@@ -970,6 +1124,8 @@ class OfficialLspServerBackend:
             try:
                 doc_symbols = self._ls.request_document_symbols(def_rel)
             except Exception as exc:
+                if _is_server_terminated_error(self._ls, exc):
+                    raise
                 if _is_outside_workspace_error(exc):
                     if not _lexical_top_level_ok():
                         return None
@@ -998,48 +1154,90 @@ class OfficialLspServerBackend:
     ) -> tuple[int, list[tuple[str, str, str, bool, str, list[dict[str, Any]]]]]:
         """Single walk across repo root and extra local modules counting overloads & import candidates.
 
+        Uses a lightweight ``(mtime_ns, size)`` summary cache (without retaining full source text
+        in memory) so unchanged files are neither re-read nor re-masked across hot queries.
         Returns ``(top_level_decl_count, [(norm_abs, abs_path, rel_to_repo, in_repo, text, descs), ...])``.
         """
-        repo_root_str = _resolve_abs_path_str(self._ls.repository_root_path)
+        norm_old = old_name.strip().strip("`")
+        import_key = (target_pkg, norm_old)
+        repo_root_str = _norm_resolved_str(_resolve_abs_path_str(self._ls.repository_root_path))
+        repo_root_cmp = repo_root_str.casefold() if self._case_insensitive else repo_root_str
         repo_root = Path(repo_root_str)
         scan_roots = [repo_root, *self._get_extra_scan_roots()]
         decl_count = 0
         candidates: list[tuple[str, str, str, bool, str, list[dict[str, Any]]]] = []
         seen_files: set[str] = set()
+        seen_disk_files: set[str] = set()
 
-        def _visit(cand_abs_path: Path) -> None:
+        def _visit(cand_abs_path: Path, *, pre_resolved: bool = False) -> None:
             nonlocal decl_count
-            cand_abs = _resolve_abs_path_str(cand_abs_path)
-            norm_abs = _norm_abs_key(cand_abs, case_insensitive=self._case_insensitive)
+            cand_abs = _norm_resolved_str(str(cand_abs_path) if pre_resolved else _resolve_abs_path_str(cand_abs_path))
+            norm_abs = cand_abs.casefold() if self._case_insensitive else cand_abs
             if norm_abs in seen_files:
                 return
-            in_repo = _is_within_root(cand_abs, repo_root_str, case_insensitive=self._case_insensitive)
+            in_repo = _relative_parts_from_resolved(cand_abs, norm_abs, repo_root_str, repo_root_cmp) is not None
             try:
                 rel_to_repo = os.path.relpath(cand_abs, repo_root_str).replace("\\", "/")
             except ValueError:
-                rel_to_repo = cand_abs.replace("\\", "/")
+                rel_to_repo = cand_abs
             if in_repo and self._safe_is_ignored_path(rel_to_repo):
                 return
             seen_files.add(norm_abs)
-            cand_text = self._read_abs_text(cand_abs, open_map)
-            if cand_text is None:
+
+            # In-memory open buffers always bypass the disk summary cache.
+            if norm_abs in open_map:
+                cand_text = open_map[norm_abs][1]
+                if norm_old not in cand_text:
+                    return
+                if parse_package_declaration(cand_text) == target_pkg:
+                    decl_count += count_top_level_declarations(cand_text, norm_old)
+                if "import" in cand_text:
+                    descs = find_explicit_import_edit_descriptors(cand_text, target_pkg, norm_old)
+                    if descs:
+                        candidates.append((norm_abs, cand_abs, rel_to_repo, in_repo, cand_text, descs))
                 return
-            # Cheap literal prefilter before lexical masking.
-            if old_name not in cand_text:
+
+            try:
+                st = os.stat(cand_abs)
+            except OSError:
                 return
-            if parse_package_declaration(cand_text) == target_pkg:
-                decl_count += count_top_level_declarations(cand_text, old_name)
-            if "import" in cand_text:
-                descs = find_explicit_import_edit_descriptors(cand_text, target_pkg, old_name)
+            seen_disk_files.add(norm_abs)
+            cached = self._file_scan_cache.get(norm_abs)
+            cand_text: str | None = None
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                pkg_name, has_import, decl_counts, imported_keys = cached[2], cached[3], cached[4], cached[5]
+            else:
+                cand_text = self._read_abs_text(cand_abs, open_map)
+                if cand_text is None:
+                    return
+                pkg_name, has_import, decl_counts, imported_keys = extract_file_scan_summary(cand_text)
+                self._file_scan_cache[norm_abs] = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    pkg_name,
+                    has_import,
+                    decl_counts,
+                    imported_keys,
+                )
+
+            if pkg_name == target_pkg:
+                decl_count += decl_counts.get(norm_old, 0)
+            if has_import and import_key in imported_keys:
+                if cand_text is None:
+                    cand_text = self._read_abs_text(cand_abs, open_map)
+                    if cand_text is None:
+                        return
+                descs = find_explicit_import_edit_descriptors(cand_text, target_pkg, norm_old)
                 if descs:
                     candidates.append((norm_abs, cand_abs, rel_to_repo, in_repo, cand_text, descs))
 
         for scan_root in scan_roots:
             if not scan_root.is_dir():
                 continue
-            scan_is_repo = _norm_abs_key(scan_root, case_insensitive=self._case_insensitive) == _norm_abs_key(
-                repo_root_str, case_insensitive=self._case_insensitive
-            )
+            scan_root_str = _norm_resolved_str(str(scan_root))
+            scan_is_repo = (
+                scan_root_str.casefold() if self._case_insensitive else scan_root_str
+            ) == repo_root_cmp
             for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=False):
                 cur_dir = Path(dirpath)
                 rel_dir_path = cur_dir.relative_to(scan_root)
@@ -1057,12 +1255,18 @@ class OfficialLspServerBackend:
                 for filename in sorted(filenames):
                     if not filename.endswith(".cj"):
                         continue
-                    _visit(cur_dir / filename)
+                    _visit(cur_dir / filename, pre_resolved=True)
 
         # Include any unsaved in-memory .cj buffers not present on disk.
         for _norm_abs, (buf_abs, _contents) in open_map.items():
             if buf_abs.endswith(".cj"):
                 _visit(Path(buf_abs))
+
+        # Prune deleted files from cache so long-lived sessions never retain stale paths.
+        if self._file_scan_cache:
+            for cached_key in list(self._file_scan_cache.keys()):
+                if cached_key not in seen_disk_files:
+                    del self._file_scan_cache[cached_key]
 
         return decl_count, candidates
 
@@ -1151,6 +1355,15 @@ class OfficialLspServerBackend:
             if find_explicit_import_edit_descriptors(cand_text, target_pkg, new_name):
                 return None
             if desc["kind"] == "single":
+                if desc.get("has_semicolon"):
+                    col = desc["stmt_end_col"]
+                    return {
+                        "range": {
+                            "start": {"line": desc["line"], "character": col},
+                            "end": {"line": desc["line"], "character": col},
+                        },
+                        "newText": f"; {desc['modifier']}import {target_pkg}.{new_name}",
+                    }
                 eol = "\r\n" if "\r\n" in cand_text else "\n"
                 col = desc["line_end_col"]
                 return {

@@ -155,7 +155,9 @@ def _format_text(report: dict[str, Any]) -> str:
     else:
         lines.append(f"Selected backend (requested={report['requested_backend']}): NONE")
         if report["error"]:
-            lines.append(f"Error: {report['error']}")
+            lines.append("Error:")
+            for err_line in str(report["error"]).splitlines():
+                lines.append(f"  {err_line}" if err_line else "")
 
     lines.append("")
     lines.append("Warnings:")

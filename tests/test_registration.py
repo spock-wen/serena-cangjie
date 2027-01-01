@@ -524,3 +524,77 @@ def test_doctor_checks_entry_point_value(monkeypatch: pytest.MonkeyPatch) -> Non
     assert ok is False
     assert ep_value == "wrong_pkg:register"
     assert err and "serena_cangjie:register" in err
+
+
+@pytest.mark.parametrize(
+    "system,expected_primary",
+    [
+        ("Darwin", 'export CANGJIE_HOME="<path-to-cangjie>"'),
+        ("Linux", 'export CANGJIE_HOME="<path-to-cangjie>"'),
+        ("Windows", '$env:CANGJIE_HOME = "<path-to-cangjie>"'),
+    ],
+)
+def test_missing_sdk_error_is_actionable_per_platform(
+    tmp_path: Path, system: str, expected_primary: str
+) -> None:
+    from serena_cangjie.detect import resolve_backend
+
+    empty_home = tmp_path / f"empty_{system}"
+    empty_home.mkdir()
+    with pytest.raises(FileNotFoundError) as exc_info:
+        resolve_backend(
+            backend="auto",
+            env={},
+            system=system,
+            homes=[empty_home],
+            which_fn=lambda _: None,
+        )
+    msg = str(exc_info.value)
+    assert expected_primary in msg
+    assert 'export CANGJIE_HOME="<path-to-cangjie>"' in msg
+    assert '$env:CANGJIE_HOME = "<path-to-cangjie>"' in msg
+    assert "https://cangjie-lang.cn/download" in msg
+    assert "ls_specific_settings.cangjie.ls_path" in msg
+    assert "serena-cangjie doctor" in msg
+    assert "v0.6.0" in msg
+    assert "SHA256SUMS" in msg
+    assert "v0.8.0" in msg
+    assert "#466" in msg
+    assert "SIGSEGV" in msg
+    assert "CompilerCangjieProject.cpp:186" in msg
+    assert "Searched official LSPServer locations:" in msg
+    assert "Searched cjls locations:" in msg
+    if system in ("Darwin", "Linux"):
+        assert msg.index("export CANGJIE_HOME") < msg.index("$env:CANGJIE_HOME")
+    else:
+        assert msg.index("$env:CANGJIE_HOME") < msg.index("export CANGJIE_HOME")
+
+
+def test_doctor_untrusted_text_output_gives_actionable_next_steps(tmp_path: Path) -> None:
+    sdk_root = tmp_path / "cangjie"
+    _make_fake_sdk(sdk_root, system=platform.system())
+    env = os.environ.copy()
+    env["CANGJIE_HOME"] = str(sdk_root)
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env.pop("CANGJIE_SDK_HOME", None)
+    env.pop("CANGJIE_PATH", None)
+
+    proc = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--untrusted"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    out = proc.stdout
+    assert "fail-closed" in out.lower()
+    assert "untrusted" in out.lower()
+    assert "https://cangjie-lang.cn/download" in out
+    assert "ls_specific_settings.cangjie.ls_path" in out
+    assert 'backend: "lspserver"' in out
+    assert "serena-cangjie doctor" in out
+    assert "v0.6.0" in out
+    assert "SHA256SUMS" in out
+    assert "#466" in out

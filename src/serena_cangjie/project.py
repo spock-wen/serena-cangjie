@@ -1093,25 +1093,21 @@ def parse_package_declaration(source: str) -> str | None:
     return ".".join(parts) if parts else None
 
 
-def count_top_level_declarations(source: str, symbol_name: str) -> int:
-    """Count top-level declarations named ``symbol_name`` at brace depth 0."""
-    target = _normalize_ident(symbol_name)
-    if not target or target not in source:
-        return 0
-    masked = _mask_comments_and_strings(_normalize_newlines(source))
+def _iter_top_level_decl_counts(masked: str) -> dict[str, int]:
+    """Count all top-level declarations by normalized name at brace depth 0."""
     depth = 0
-    count = 0
+    counts: dict[str, int] = {}
     stmt_buf: list[str] = []
 
     def _flush() -> None:
-        nonlocal count
         if not stmt_buf:
             return
         stmt = "".join(stmt_buf)
         stmt_buf.clear()
         for match in _TOP_LEVEL_DECL_RE.finditer(stmt):
-            if _normalize_ident(match.group(1)) == target:
-                count += 1
+            name = _normalize_ident(match.group(1))
+            if name:
+                counts[name] = counts.get(name, 0) + 1
 
     for ch in masked:
         if ch == "{":
@@ -1130,7 +1126,16 @@ def count_top_level_declarations(source: str, symbol_name: str) -> int:
                 stmt_buf.append(ch)
     if depth == 0:
         _flush()
-    return count
+    return counts
+
+
+def count_top_level_declarations(source: str, symbol_name: str) -> int:
+    """Count top-level declarations named ``symbol_name`` at brace depth 0."""
+    target = _normalize_ident(symbol_name)
+    if not target or target not in source:
+        return 0
+    masked = _mask_comments_and_strings(_normalize_newlines(source))
+    return _iter_top_level_decl_counts(masked).get(target, 0)
 
 
 def _find_import_brace_span(masked: str, idx: int, stmt_end: int) -> tuple[int, int] | None:
@@ -1147,6 +1152,165 @@ def _find_import_brace_span(masked: str, idx: int, stmt_end: int) -> tuple[int, 
         if look < n and masked[look] == "{":
             return idx, look
     return None
+
+
+def _scan_explicit_imports(
+    masked: str,
+    *,
+    lines: list[str] | None = None,
+    line_starts: list[int] | None = None,
+    target_package: str | None = None,
+    norm_symbol: str | None = None,
+) -> tuple[list[dict[str, Any]], frozenset[tuple[str, str]]]:
+    """Parse explicit non-wildcard imports from masked source in a single pass."""
+    descriptors: list[dict[str, Any]] = []
+    keys: set[tuple[str, str]] = set()
+    want_descs = lines is not None and line_starts is not None
+    n = len(masked)
+
+    for start_match in _IMPORT_MODIFIER_RE.finditer(masked):
+        modifier = start_match.group(1) or ""
+        idx = start_match.end()
+        while idx < n and masked[idx] in " \t":
+            idx += 1
+        nl_pos = masked.find("\n", idx)
+        semi_pos = masked.find(";", idx)
+        end_candidates = [p for p in (nl_pos, semi_pos) if p != -1]
+        stmt_end = min(end_candidates) if end_candidates else n
+        has_semicolon = semi_pos != -1 and semi_pos == stmt_end
+
+        brace_info = _find_import_brace_span(masked, idx, stmt_end)
+        if brace_info is not None:
+            prefix_start, brace_pos = brace_info
+            prefix_raw = masked[prefix_start:brace_pos].strip()
+            close_pos = masked.find("}", brace_pos + 1)
+            if close_pos == -1:
+                continue
+            prefix_segs = _split_qualified_segments(prefix_raw.rstrip("."))
+            body = masked[brace_pos + 1 : close_pos]
+            body_offset = brace_pos + 1
+            for item_match in _IMPORT_ITEM_RE.finditer(body):
+                path_raw = item_match.group(1)
+                if path_raw.rstrip().endswith("*"):
+                    continue
+                raw_last = path_raw.rsplit(".", 1)[-1].strip()
+                segs = _split_qualified_segments(path_raw)
+                if not segs:
+                    continue
+                full_segs = [*prefix_segs, *segs]
+                if len(full_segs) < 2:
+                    continue
+                pkg_name = ".".join(full_segs[:-1])
+                sym_name = segs[-1]
+                if target_package is not None and pkg_name != target_package:
+                    continue
+                if norm_symbol is not None and sym_name != norm_symbol:
+                    continue
+                keys.add((pkg_name, sym_name))
+                if not want_descs:
+                    continue
+                assert lines is not None and line_starts is not None
+                ident_end = body_offset + item_match.end(1)
+                ident_start = ident_end - len(raw_last)
+                token_end = ident_end
+                if raw_last.startswith("`") and raw_last.endswith("`") and len(raw_last) >= 2:
+                    ident_start += 1
+                    ident_end -= 1
+                has_alias = bool(re.search(r"\bas\b", item_match.group(0)[len(path_raw) :]))
+                line_idx, start_u16 = _offset_to_line_u16_col(lines, line_starts, ident_start)
+                end_line_idx, end_u16 = _offset_to_line_u16_col(lines, line_starts, ident_end)
+                _, tok_end_u16 = _offset_to_line_u16_col(lines, line_starts, token_end)
+                if line_idx == end_line_idx:
+                    line_end_col = len(lines[line_idx].encode("utf-16-le")) // 2
+                    descriptors.append(
+                        {
+                            "line": line_idx,
+                            "start": start_u16,
+                            "end": end_u16,
+                            "token_end": tok_end_u16,
+                            "kind": "brace",
+                            "has_alias": has_alias,
+                            "has_semicolon": False,
+                            "stmt_end_col": line_end_col,
+                            "modifier": modifier,
+                            "insert_prefix": ".".join(segs[:-1]) + "." if len(segs) > 1 else "",
+                            "line_end_col": line_end_col,
+                        }
+                    )
+        else:
+            stmt = masked[idx:stmt_end]
+            item_match = _IMPORT_ITEM_RE.match(stmt)
+            if not item_match:
+                continue
+            path_raw = item_match.group(1)
+            if path_raw.rstrip().endswith("*"):
+                continue
+            raw_last = path_raw.rsplit(".", 1)[-1].strip()
+            segs = _split_qualified_segments(path_raw)
+            if len(segs) < 2:
+                continue
+            pkg_name = ".".join(segs[:-1])
+            sym_name = segs[-1]
+            if target_package is not None and pkg_name != target_package:
+                continue
+            if norm_symbol is not None and sym_name != norm_symbol:
+                continue
+            keys.add((pkg_name, sym_name))
+            if not want_descs:
+                continue
+            assert lines is not None and line_starts is not None
+            ident_end = idx + item_match.end(1)
+            ident_start = ident_end - len(raw_last)
+            if raw_last.startswith("`") and raw_last.endswith("`") and len(raw_last) >= 2:
+                ident_start += 1
+                ident_end -= 1
+            has_alias = bool(re.search(r"\bas\b", item_match.group(0)[len(path_raw) :]))
+            line_idx, start_u16 = _offset_to_line_u16_col(lines, line_starts, ident_start)
+            end_line_idx, end_u16 = _offset_to_line_u16_col(lines, line_starts, ident_end)
+            if line_idx == end_line_idx:
+                line_end_col = len(lines[line_idx].encode("utf-16-le")) // 2
+                stmt_end_col = line_end_col
+                if has_semicolon:
+                    semi_line_idx, semi_u16 = _offset_to_line_u16_col(lines, line_starts, semi_pos)
+                    if semi_line_idx == line_idx:
+                        stmt_end_col = semi_u16
+                    else:
+                        has_semicolon = False
+                descriptors.append(
+                    {
+                        "line": line_idx,
+                        "start": start_u16,
+                        "end": end_u16,
+                        "token_end": end_u16,
+                        "kind": "single",
+                        "has_alias": has_alias,
+                        "has_semicolon": has_semicolon,
+                        "stmt_end_col": stmt_end_col,
+                        "modifier": modifier,
+                        "insert_prefix": "",
+                        "line_end_col": line_end_col,
+                    }
+                )
+    return descriptors, frozenset(keys)
+
+
+def extract_file_scan_summary(
+    source: str,
+) -> tuple[str | None, bool, dict[str, int], frozenset[tuple[str, str]]]:
+    """Return ``(package_name, has_import, decl_counts, imported_keys)`` in one masked pass."""
+    has_import = "import" in source
+    norm = _normalize_newlines(source)
+    masked = _mask_comments_and_strings(norm)
+    pkg_match = _PKG_DECL_RE.search(masked)
+    pkg_name: str | None = None
+    if pkg_match:
+        parts = [part.strip() for part in pkg_match.group(1).split(".") if part.strip()]
+        pkg_name = ".".join(parts) if parts else None
+    decl_counts = _iter_top_level_decl_counts(masked)
+    imported_keys: frozenset[tuple[str, str]] = frozenset()
+    if has_import:
+        _descs, imported_keys = _scan_explicit_imports(masked)
+    return pkg_name, has_import, decl_counts, imported_keys
 
 
 def find_explicit_import_edit_descriptors(
@@ -1176,102 +1340,13 @@ def find_explicit_import_edit_descriptors(
         line_starts.append(pos)
         pos += len(line) + 1
 
-    descriptors: list[dict[str, Any]] = []
-    n = len(masked)
-
-    for start_match in _IMPORT_MODIFIER_RE.finditer(masked):
-        modifier = start_match.group(1) or ""
-        idx = start_match.end()
-        while idx < n and masked[idx] in " \t":
-            idx += 1
-        nl_pos = masked.find("\n", idx)
-        semi_pos = masked.find(";", idx)
-        end_candidates = [p for p in (nl_pos, semi_pos) if p != -1]
-        stmt_end = min(end_candidates) if end_candidates else n
-
-        brace_info = _find_import_brace_span(masked, idx, stmt_end)
-        if brace_info is not None:
-            prefix_start, brace_pos = brace_info
-            prefix_raw = masked[prefix_start:brace_pos].strip()
-            close_pos = masked.find("}", brace_pos + 1)
-            if close_pos == -1:
-                continue
-            prefix_segs = _split_qualified_segments(prefix_raw.rstrip("."))
-            body = masked[brace_pos + 1 : close_pos]
-            body_offset = brace_pos + 1
-            for item_match in _IMPORT_ITEM_RE.finditer(body):
-                path_raw = item_match.group(1)
-                if path_raw.rstrip().endswith("*"):
-                    continue
-                raw_last = path_raw.rsplit(".", 1)[-1].strip()
-                segs = _split_qualified_segments(path_raw)
-                if not segs:
-                    continue
-                full_segs = [*prefix_segs, *segs]
-                if len(full_segs) < 2:
-                    continue
-                if ".".join(full_segs[:-1]) != target_package or segs[-1] != norm_symbol:
-                    continue
-                ident_end = body_offset + item_match.end(1)
-                ident_start = ident_end - len(raw_last)
-                token_end = ident_end
-                if raw_last.startswith("`") and raw_last.endswith("`") and len(raw_last) >= 2:
-                    ident_start += 1
-                    ident_end -= 1
-                has_alias = bool(re.search(r"\bas\b", item_match.group(0)[len(path_raw) :]))
-                line_idx, start_u16 = _offset_to_line_u16_col(lines, line_starts, ident_start)
-                end_line_idx, end_u16 = _offset_to_line_u16_col(lines, line_starts, ident_end)
-                _, tok_end_u16 = _offset_to_line_u16_col(lines, line_starts, token_end)
-                if line_idx == end_line_idx:
-                    descriptors.append(
-                        {
-                            "line": line_idx,
-                            "start": start_u16,
-                            "end": end_u16,
-                            "token_end": tok_end_u16,
-                            "kind": "brace",
-                            "has_alias": has_alias,
-                            "modifier": modifier,
-                            "insert_prefix": ".".join(segs[:-1]) + "." if len(segs) > 1 else "",
-                            "line_end_col": len(lines[line_idx].encode("utf-16-le")) // 2,
-                        }
-                    )
-        else:
-            stmt = masked[idx:stmt_end]
-            item_match = _IMPORT_ITEM_RE.match(stmt)
-            if not item_match:
-                continue
-            path_raw = item_match.group(1)
-            if path_raw.rstrip().endswith("*"):
-                continue
-            raw_last = path_raw.rsplit(".", 1)[-1].strip()
-            segs = _split_qualified_segments(path_raw)
-            if len(segs) < 2:
-                continue
-            if ".".join(segs[:-1]) != target_package or segs[-1] != norm_symbol:
-                continue
-            ident_end = idx + item_match.end(1)
-            ident_start = ident_end - len(raw_last)
-            if raw_last.startswith("`") and raw_last.endswith("`") and len(raw_last) >= 2:
-                ident_start += 1
-                ident_end -= 1
-            has_alias = bool(re.search(r"\bas\b", item_match.group(0)[len(path_raw) :]))
-            line_idx, start_u16 = _offset_to_line_u16_col(lines, line_starts, ident_start)
-            end_line_idx, end_u16 = _offset_to_line_u16_col(lines, line_starts, ident_end)
-            if line_idx == end_line_idx:
-                descriptors.append(
-                    {
-                        "line": line_idx,
-                        "start": start_u16,
-                        "end": end_u16,
-                        "token_end": end_u16,
-                        "kind": "single",
-                        "has_alias": has_alias,
-                        "modifier": modifier,
-                        "insert_prefix": "",
-                        "line_end_col": len(lines[line_idx].encode("utf-16-le")) // 2,
-                    }
-                )
+    descriptors, _keys = _scan_explicit_imports(
+        masked,
+        lines=lines,
+        line_starts=line_starts,
+        target_package=target_package,
+        norm_symbol=norm_symbol,
+    )
     return descriptors
 
 

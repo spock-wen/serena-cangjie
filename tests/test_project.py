@@ -1566,3 +1566,70 @@ def test_external_lexical_check_rejects_params_generics_and_multiline_private() 
     assert _is_top_level_decl_at(src, 9, 6, "Cell")
     assert not _is_line_private_decl(src, 11, 11)
     assert _is_top_level_decl_at(src, 11, 11, "afterPriv")
+
+
+def test_is_line_private_decl_same_line_semicolon() -> None:
+    from serena_cangjie.lspserver import _is_line_private_decl
+
+    line = "private let a = 1; public let b = 2; let c = 3\n"
+    assert _is_line_private_decl(line, 0, line.index("a =") )
+    assert not _is_line_private_decl(line, 0, line.index("b ="))
+    assert not _is_line_private_decl(line, 0, line.index("c ="))
+
+
+def test_single_line_semicolon_import_overload_append_position() -> None:
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import find_explicit_import_edit_descriptors
+
+    src = "package app\nimport pkg.sym; let x = sym()\n"
+    descs = find_explicit_import_edit_descriptors(src, "pkg", "sym")
+    assert len(descs) == 1
+    assert descs[0]["has_semicolon"] is True
+
+    backend = object.__new__(OfficialLspServerBackend)
+    edit = backend._build_import_text_edit(
+        is_overloaded=True,
+        target_pkg="pkg",
+        new_name="sym2",
+        cand_text=src,
+        desc=descs[0],
+    )
+    assert edit is not None
+    # Insert right before ';' so the new import precedes `let x = sym()`.
+    line_text = src.splitlines()[1]
+    col = edit["range"]["start"]["character"]
+    assert edit["range"]["end"]["character"] == col
+    updated = line_text[:col] + edit["newText"] + line_text[col:]
+    assert updated == "import pkg.sym; import pkg.sym2; let x = sym()"
+
+
+def test_extract_file_scan_summary_matches_existing_helpers() -> None:
+    from serena_cangjie.project import (
+        count_top_level_declarations,
+        extract_file_scan_summary,
+        find_explicit_import_edit_descriptors,
+        parse_package_declaration,
+    )
+
+    src = (
+        "package org::demo.core\n"
+        "// import fake.pkg.Ignored\n"
+        'let s = #"import raw.pkg.Ignored"#\n'
+        "public import demo.util.Helper\n"
+        "import demo.model.{`Point`, Box as B, *}\n"
+        "public func compute(x: Int64): Int64 { return x }\n"
+        "public func compute(s: String): Int64 { return s.size }\n"
+        "public class Widget { let inner: Int64 = 1 }\n"
+    )
+    pkg, has_import, decl_counts, imported_keys = extract_file_scan_summary(src)
+    assert pkg == parse_package_declaration(src)
+    assert has_import is True
+    assert decl_counts.get("compute") == count_top_level_declarations(src, "compute") == 2
+    assert decl_counts.get("Widget") == count_top_level_declarations(src, "Widget") == 1
+    assert "inner" not in decl_counts
+    assert ("demo.util", "Helper") in imported_keys
+    assert ("demo.model", "Point") in imported_keys
+    assert ("demo.model", "Box") in imported_keys
+    assert ("fake.pkg", "Ignored") not in imported_keys
+    assert ("raw.pkg", "Ignored") not in imported_keys
+    assert find_explicit_import_edit_descriptors(src, "demo.model", "Point")
