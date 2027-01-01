@@ -46,6 +46,14 @@ RENAME_EMPTY_EDIT_WARNING = (
     "succeeding silently; still verify replaced occurrence counts on disk and run 'cjpm build'."
 )
 
+INDEX_SYNC_WARNING = (
+    "Official LSPServer ignores workspace/didChangeWatchedFiles for files previously opened via "
+    "didOpen/didClose and does not index newly created files from watched notifications alone. "
+    "serena-cangjie automatically pushes full-text didOpen/didChange/didSave/didClose syncs for "
+    "changed/created .cj files detected via (mtime_ns, size, inode); after large external edits "
+    "with identical stat metadata or long batch sessions, restart the LS session and verify with 'cjpm build'."
+)
+
 
 @dataclass(frozen=True)
 class ResolvedBackend:

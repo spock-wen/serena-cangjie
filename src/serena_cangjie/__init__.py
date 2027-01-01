@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from overrides import override
 from solidlsp.dependency_provider import LanguageServerDependencyProvider
-from solidlsp.ls import SolidLanguageServer
+from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer
 from solidlsp.ls_config import (
     ExternalLanguageServerId,
     FilenameMatcher,
@@ -102,7 +103,30 @@ class CangjieLanguageServer(SolidLanguageServer):
         self._backend.start_server()
 
     @override
+    def notify_files_created(self, relative_file_paths: Sequence[str]) -> None:
+        if self._backend.kind == "lspserver":
+            self._backend.notify_files_created(relative_file_paths)  # type: ignore[union-attr]
+
+    @override
+    def request_document_symbols(
+        self,
+        relative_file_path: str,
+        file_buffer: LSPFileBuffer | None = None,
+    ) -> DocumentSymbols:
+        if self._backend.kind == "lspserver":
+            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
+        return super().request_document_symbols(relative_file_path, file_buffer=file_buffer)
+
+    @override
+    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[Any]:
+        if self._backend.kind == "lspserver":
+            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
+        return super().request_definition(relative_file_path, line, column)
+
+    @override
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[Any]:
+        if self._backend.kind == "lspserver":
+            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
         base_refs_fn = super().request_references
         refs = base_refs_fn(relative_file_path, line, column)
         if self._backend.kind == "lspserver":
@@ -121,6 +145,8 @@ class CangjieLanguageServer(SolidLanguageServer):
     ) -> Any:
         from .lspserver import count_workspace_edit_changes, ensure_non_empty_rename_edit
 
+        if self._backend.kind == "lspserver":
+            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
         open_ctx = (
             self.open_file(relative_file_path)
             if self._backend.kind == "lspserver" and getattr(self, "server_started", False)

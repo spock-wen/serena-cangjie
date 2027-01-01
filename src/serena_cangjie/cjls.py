@@ -87,6 +87,7 @@ class CjlsBackend:
                 },
                 "workspace": {
                     "workspaceFolders": True,
+                    "didChangeWatchedFiles": {"dynamicRegistration": True},
                 },
                 "window": {
                     "workDoneProgress": True,

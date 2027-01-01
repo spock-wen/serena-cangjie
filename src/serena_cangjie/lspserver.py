@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import platform
@@ -10,7 +11,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -819,6 +820,10 @@ class OfficialLspServerBackend:
         self._diagnostics_lock = threading.Lock()
         self._diagnostics_cond = threading.Condition(self._diagnostics_lock)
         self._diagnostics_by_file: dict[str, list[dict[str, Any]]] = {}
+        self._watched_file_stats: dict[str, tuple[int, int, int, str]] | None = None
+        self._doc_versions: dict[str, int] = {}
+        self._sync_lock = threading.Lock()
+        self._sync_depth = 0
 
         if not ls.config.is_project_trusted:
             log.warning(MACRO_SECURITY_WARNING)
@@ -876,6 +881,7 @@ class OfficialLspServerBackend:
                 "workspace": {
                     "workspaceFolders": True,
                     "workspaceEdit": {"documentChanges": True},
+                    "didChangeWatchedFiles": {"dynamicRegistration": True},
                 },
                 "window": {
                     "workDoneProgress": True,
@@ -1137,6 +1143,10 @@ class OfficialLspServerBackend:
         with self._diagnostics_cond:
             self._diagnostics_by_file.clear()
             self._diagnostics_cond.notify_all()
+        with self._sync_lock:
+            self._watched_file_stats = None
+            self._doc_versions.clear()
+            self._sync_depth = 0
 
         def _noop(_params: Any) -> None:
             return None
@@ -1202,6 +1212,212 @@ class OfficialLspServerBackend:
                     "LSPServer did not complete initial indexing progress within %.1fs; proceeding anyway",
                     wait_timeout,
                 )
+        with self._sync_lock:
+            self._watched_file_stats = self._collect_watched_cj_stats()
+
+    @contextlib.contextmanager
+    def _suppress_file_sync(self) -> Iterator[None]:
+        with self._sync_lock:
+            self._sync_depth += 1
+        try:
+            yield
+        finally:
+            with self._sync_lock:
+                self._sync_depth = max(0, self._sync_depth - 1)
+
+    def _collect_watched_cj_stats(self) -> dict[str, tuple[int, int, int, str]]:
+        repo_root_str = _norm_resolved_str(_resolve_abs_path_str(self._ls.repository_root_path))
+        repo_root_cmp = repo_root_str.casefold() if self._case_insensitive else repo_root_str
+        repo_root = Path(repo_root_str)
+        scan_roots = [repo_root, *self._get_extra_scan_roots()]
+        stats: dict[str, tuple[int, int, int, str]] = {}
+        for scan_root in scan_roots:
+            if not scan_root.is_dir():
+                continue
+            scan_root_str = _norm_resolved_str(str(scan_root))
+            scan_is_repo = (
+                scan_root_str.casefold() if self._case_insensitive else scan_root_str
+            ) == repo_root_cmp
+            for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=False):
+                cur_dir = Path(dirpath)
+                rel_dir_path = cur_dir.relative_to(scan_root)
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    if d.startswith(".") or self._ls.is_ignored_dirname(d):
+                        continue
+                    if scan_is_repo:
+                        sub_rel = (rel_dir_path / d).as_posix() if str(rel_dir_path) != "." else d
+                        if self._safe_is_ignored_path(sub_rel, ignore_unsupported_files=False):
+                            continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                for filename in sorted(filenames):
+                    if not filename.endswith(".cj"):
+                        continue
+                    file_path = cur_dir / filename
+                    if file_path.is_symlink():
+                        resolved_path = file_path.resolve(strict=False)
+                        cand_abs = _norm_resolved_str(str(resolved_path))
+                    else:
+                        cand_abs = _norm_resolved_str(str(file_path))
+                    norm_abs = cand_abs.casefold() if self._case_insensitive else cand_abs
+                    if norm_abs in stats:
+                        continue
+                    in_repo = _relative_parts_from_resolved(cand_abs, norm_abs, repo_root_str, repo_root_cmp) is not None
+                    if in_repo:
+                        try:
+                            rel_to_repo = os.path.relpath(cand_abs, repo_root_str).replace("\\", "/")
+                        except ValueError:
+                            rel_to_repo = cand_abs
+                        if self._safe_is_ignored_path(rel_to_repo):
+                            continue
+                    try:
+                        st = os.stat(cand_abs)
+                    except OSError:
+                        continue
+                    stats[norm_abs] = (st.st_mtime_ns, st.st_size, st.st_ino, cand_abs)
+        return stats
+
+    def _get_open_buffer_keys(self) -> set[str]:
+        buffers = getattr(self._ls, "open_file_buffers", None)
+        if not isinstance(buffers, Mapping):
+            return set()
+        open_keys: set[str] = set()
+        for uri in buffers:
+            if not isinstance(uri, str):
+                continue
+            abs_path = abs_path_from_uri(uri)
+            if abs_path:
+                open_keys.add(_norm_abs_key(abs_path, case_insensitive=self._case_insensitive))
+        return open_keys
+
+    def _sync_single_file_full_text(self, uri: str, abs_path: str) -> None:
+        """Push full text via didOpen -> didChange -> didSave -> didClose.
+
+        Official SDK 1.2.1 LSPServer ignores workspace/didChangeWatchedFiles for files that
+        have already been opened via didOpen/didClose in the same session, and does not
+        refresh its index on didOpen+didClose alone or on didChangeWatchedFiles(Created).
+        """
+        try:
+            text = Path(abs_path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            log.debug("Skipping file sync for unreadable path %s: %s", abs_path, exc)
+            return
+        with self._sync_lock:
+            v_open = self._doc_versions.get(uri, 0) + 1
+            v_change = v_open + 1
+            self._doc_versions[uri] = v_change
+        notify = self._ls.server.notify
+        notify.did_open_text_document(
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": self.language_id,
+                    "version": v_open,
+                    "text": text,
+                }
+            }
+        )
+        notify.did_change_text_document(
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "version": v_change,
+                },
+                "contentChanges": [{"text": text}],
+            }
+        )
+        notify.did_save_text_document({"textDocument": {"uri": uri}})
+        notify.did_close_text_document({"textDocument": {"uri": uri}})
+
+    def sync_file_system_changes(self, *, extra_created: Sequence[str] = ()) -> int:
+        """Detect external .cj changes on disk and synchronize official LSPServer state."""
+        if not _is_ls_alive(self._ls):
+            return 0
+        with self._sync_lock:
+            if self._sync_depth > 0:
+                return 0
+            previous = self._watched_file_stats
+
+        current = self._collect_watched_cj_stats()
+        if previous is None:
+            with self._sync_lock:
+                self._watched_file_stats = current
+            if not extra_created:
+                return 0
+            previous = current
+
+        open_keys = self._get_open_buffer_keys()
+        events: list[tuple[int, str, str, str]] = []  # (change_type, norm_key, abs_path, uri)
+        seen_event_keys: set[str] = set()
+        next_snapshot = dict(current)
+
+        for key, cur_entry in current.items():
+            prev_entry = previous.get(key)
+            if prev_entry is None:
+                if key in open_keys:
+                    next_snapshot.pop(key, None)
+                    continue
+                events.append((1, key, cur_entry[3], path_to_file_uri(cur_entry[3])))
+                seen_event_keys.add(key)
+            elif cur_entry[:3] != prev_entry[:3]:
+                if key in open_keys:
+                    next_snapshot[key] = prev_entry
+                    continue
+                events.append((2, key, cur_entry[3], path_to_file_uri(cur_entry[3])))
+                seen_event_keys.add(key)
+
+        for key, prev_entry in previous.items():
+            if key not in current:
+                if key in open_keys:
+                    next_snapshot[key] = prev_entry
+                    continue
+                events.append((3, key, prev_entry[3], path_to_file_uri(prev_entry[3])))
+                seen_event_keys.add(key)
+
+        for rel_path in extra_created:
+            if not isinstance(rel_path, str) or not rel_path:
+                continue
+            abs_p = _norm_resolved_str(_resolve_abs_path_str(os.path.join(self._ls.repository_root_path, rel_path)))
+            key = abs_p.casefold() if self._case_insensitive else abs_p
+            if key in seen_event_keys or key in open_keys or not os.path.isfile(abs_p):
+                continue
+            events.append((1, key, abs_p, path_to_file_uri(abs_p)))
+            seen_event_keys.add(key)
+            try:
+                st = os.stat(abs_p)
+                next_snapshot[key] = (st.st_mtime_ns, st.st_size, st.st_ino, abs_p)
+            except OSError:
+                pass
+
+        with self._sync_lock:
+            self._watched_file_stats = next_snapshot
+
+        if not events:
+            return 0
+
+        for _ctype, key, _abs_p, _uri in events:
+            self._file_scan_cache.pop(key, None)
+
+        deleted_changes = [{"uri": uri, "type": ctype} for ctype, _key, _abs_p, uri in events if ctype == 3]
+        try:
+            # Push full-text document cycles for Created/Changed files without preceding them
+            # with a batched workspace/didChangeWatchedFiles notification: on SDK 1.2.1 LSPServer,
+            # mixing Changed (on a previously opened file) and Created in one watched batch can
+            # cause the newly created file to be dropped from cross-file references.
+            for ctype, _key, abs_p, uri in events:
+                if ctype in (1, 2):
+                    self._sync_single_file_full_text(uri, abs_p)
+            if deleted_changes:
+                self._ls.server.notify.did_change_watched_files({"changes": deleted_changes})
+        except Exception as exc:
+            if _is_server_terminated_error(self._ls, exc):
+                raise
+            log.warning("Failed to synchronize watched file changes with LSPServer: %s", exc)
+        return len(events)
+
+    def notify_files_created(self, relative_file_paths: Sequence[str]) -> None:
+        self.sync_file_system_changes(extra_created=relative_file_paths)
 
     def _record_diagnostics(self, params: Any) -> None:
         if not isinstance(params, Mapping):
@@ -1589,86 +1805,87 @@ class OfficialLspServerBackend:
         ``import pkg.name`` statements are intentionally omitted so references for one overload
         are not polluted by imports shared with other overloads.
         """
-        open_map = self._get_open_buffer_map()
-        info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
-        if info is None:
-            return refs
+        with self._suppress_file_sync():
+            open_map = self._get_open_buffer_map()
+            info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
+            if info is None:
+                return refs
 
-        repo_root = _resolve_abs_path_str(self._ls.repository_root_path)
-        seen: set[tuple[str, int, int]] = set()
-        for r in refs:
-            parsed = _parse_location_abs(r, repo_root=repo_root, case_insensitive=self._case_insensitive)
-            if parsed is not None:
-                seen.add((parsed[0], parsed[2], parsed[3]))
+            repo_root = _resolve_abs_path_str(self._ls.repository_root_path)
+            seen: set[tuple[str, int, int]] = set()
+            for r in refs:
+                parsed = _parse_location_abs(r, repo_root=repo_root, case_insensitive=self._case_insensitive)
+                if parsed is not None:
+                    seen.add((parsed[0], parsed[2], parsed[3]))
 
-        result = list(refs)
-        ctor_positions = info.get("ctor_positions") or ()
-        if base_refs_fn is not None and info.get("def_in_repo") and ctor_positions:
-            for cln, cch in ctor_positions:
-                if not _is_ls_alive(self._ls):
-                    raise _make_terminated_exception(
-                        self._ls, "Official Cangjie LSPServer is not running during constructor references lookup."
-                    )
-                try:
-                    ctor_refs = base_refs_fn(info["def_rel"], cln, cch)
-                except Exception as exc:
-                    if _is_server_terminated_error(self._ls, exc):
-                        raise
-                    log.warning(
-                        "request_references failed for constructor %s:%d:%d: %s",
-                        info["def_rel"],
-                        cln,
-                        cch,
-                        exc,
-                    )
-                    continue
-                if not isinstance(ctor_refs, list):
-                    continue
-                for r in ctor_refs:
-                    parsed = _parse_location_abs(r, repo_root=repo_root, case_insensitive=self._case_insensitive)
-                    if parsed is None:
+            result = list(refs)
+            ctor_positions = info.get("ctor_positions") or ()
+            if base_refs_fn is not None and info.get("def_in_repo") and ctor_positions:
+                for cln, cch in ctor_positions:
+                    if not _is_ls_alive(self._ls):
+                        raise _make_terminated_exception(
+                            self._ls, "Official Cangjie LSPServer is not running during constructor references lookup."
+                        )
+                    try:
+                        ctor_refs = base_refs_fn(info["def_rel"], cln, cch)
+                    except Exception as exc:
+                        if _is_server_terminated_error(self._ls, exc):
+                            raise
+                        log.warning(
+                            "request_references failed for constructor %s:%d:%d: %s",
+                            info["def_rel"],
+                            cln,
+                            cch,
+                            exc,
+                        )
                         continue
-                    key = (parsed[0], parsed[2], parsed[3])
-                    if key not in seen:
-                        seen.add(key)
-                        result.append(r)
+                    if not isinstance(ctor_refs, list):
+                        continue
+                    for r in ctor_refs:
+                        parsed = _parse_location_abs(r, repo_root=repo_root, case_insensitive=self._case_insensitive)
+                        if parsed is None:
+                            continue
+                        key = (parsed[0], parsed[2], parsed[3])
+                        if key not in seen:
+                            seen.add(key)
+                            result.append(r)
 
-        decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
-        if decl_count > 1 or not candidates:
+            decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
+            if decl_count > 1 or not candidates:
+                return result
+
+            for norm_abs, cand_abs, cand_rel, in_repo, _cand_text, descs in candidates:
+                for desc in descs:
+                    key = (norm_abs, desc["line"], desc["start"])
+                    if key in seen:
+                        continue
+                    if in_repo and not self._verify_descriptor_matches_def(
+                        cand_rel,
+                        desc,
+                        info["def_key"],
+                        allow_empty_fallback=(
+                            decl_count == 1 and self._is_module_reachable(cand_abs, info["def_abs"])
+                        ),
+                    ):
+                        continue
+                    seen.add(key)
+                    uri = self._ls._resolve_file_uri(cand_rel) if in_repo else path_to_file_uri(cand_abs)
+                    try:
+                        rel_out = os.path.relpath(cand_abs, repo_root)
+                    except ValueError:
+                        rel_out = cand_rel
+                    result.append(
+                        {
+                            "uri": uri,
+                            "range": {
+                                "start": {"line": desc["line"], "character": desc["start"]},
+                                "end": {"line": desc["line"], "character": desc["end"]},
+                            },
+                            "absolutePath": os.path.normpath(cand_abs),
+                            "relativePath": rel_out,
+                        }
+                    )
             return result
-
-        for norm_abs, cand_abs, cand_rel, in_repo, _cand_text, descs in candidates:
-            for desc in descs:
-                key = (norm_abs, desc["line"], desc["start"])
-                if key in seen:
-                    continue
-                if in_repo and not self._verify_descriptor_matches_def(
-                    cand_rel,
-                    desc,
-                    info["def_key"],
-                    allow_empty_fallback=(
-                        decl_count == 1 and self._is_module_reachable(cand_abs, info["def_abs"])
-                    ),
-                ):
-                    continue
-                seen.add(key)
-                uri = self._ls._resolve_file_uri(cand_rel) if in_repo else path_to_file_uri(cand_abs)
-                try:
-                    rel_out = os.path.relpath(cand_abs, repo_root)
-                except ValueError:
-                    rel_out = cand_rel
-                result.append(
-                    {
-                        "uri": uri,
-                        "range": {
-                            "start": {"line": desc["line"], "character": desc["start"]},
-                            "end": {"line": desc["line"], "character": desc["end"]},
-                        },
-                        "absolutePath": os.path.normpath(cand_abs),
-                        "relativePath": rel_out,
-                    }
-                )
-        return result
 
     def _build_import_text_edit(
         self,
@@ -1814,71 +2031,72 @@ class OfficialLspServerBackend:
 
         affected_abs = {na for na, edits in cleaned_edits_by_norm_abs.items() if edits}
 
-        info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
-        if info is not None:
-            decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
-            is_overloaded = decl_count > 1
-            for norm_abs, cand_abs, cand_rel, in_repo, cand_text, descs in candidates:
-                if is_overloaded and norm_abs not in affected_abs:
-                    continue
-                added_new_import_in_file = False
-                for desc in descs:
-                    if is_overloaded and added_new_import_in_file:
-                        break
-                    if not is_overloaded and in_repo:
-                        if not self._verify_descriptor_matches_def(
-                            cand_rel,
-                            desc,
-                            info["def_key"],
-                            allow_empty_fallback=(
-                                decl_count == 1 and self._is_module_reachable(cand_abs, info["def_abs"])
-                            ),
-                        ):
-                            continue
-                    text_edit = self._build_import_text_edit(
-                        is_overloaded=is_overloaded,
-                        target_pkg=info["target_pkg"],
-                        new_name=new_name,
-                        cand_text=cand_text,
-                        desc=desc,
-                    )
-                    if text_edit is None:
+        with self._suppress_file_sync():
+            info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
+            if info is not None:
+                decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
+                is_overloaded = decl_count > 1
+                for norm_abs, cand_abs, cand_rel, in_repo, cand_text, descs in candidates:
+                    if is_overloaded and norm_abs not in affected_abs:
                         continue
-                    new_span = _extract_edit_span(text_edit)
-                    if new_span is None:
-                        continue
-                    existing = cleaned_edits_by_norm_abs.setdefault(norm_abs, [])
-                    duplicate = False
-                    overlapping = False
-                    for prev_te in existing:
-                        prev_span = _extract_edit_span(prev_te)
-                        if prev_span is None:
-                            continue
-                        if prev_span == new_span:
-                            duplicate = True
+                    added_new_import_in_file = False
+                    for desc in descs:
+                        if is_overloaded and added_new_import_in_file:
                             break
-                        a, b = (prev_span[:4], new_span[:4]) if prev_span[:2] <= new_span[:2] else (new_span[:4], prev_span[:4])
-                        if _edits_overlap(a, b):
-                            overlapping = True
-                            break
-                    if duplicate or overlapping:
-                        continue
-                    existing.append(text_edit)
-                    if is_overloaded:
-                        added_new_import_in_file = True
-                    if norm_abs not in by_norm_abs:
-                        display_abs_by_norm_abs[norm_abs] = cand_abs
-                        target_uri = self._ls._resolve_file_uri(cand_rel) if in_repo else path_to_file_uri(cand_abs)
-                        if use_doc_changes:
-                            by_norm_abs[norm_abs] = {
-                                "textDocument": {
-                                    "uri": target_uri,
-                                    "version": None,
-                                },
-                                "edits": [],
-                            }
-                        else:
-                            by_norm_abs[norm_abs] = target_uri
+                        if not is_overloaded and in_repo:
+                            if not self._verify_descriptor_matches_def(
+                                cand_rel,
+                                desc,
+                                info["def_key"],
+                                allow_empty_fallback=(
+                                    decl_count == 1 and self._is_module_reachable(cand_abs, info["def_abs"])
+                                ),
+                            ):
+                                continue
+                        text_edit = self._build_import_text_edit(
+                            is_overloaded=is_overloaded,
+                            target_pkg=info["target_pkg"],
+                            new_name=new_name,
+                            cand_text=cand_text,
+                            desc=desc,
+                        )
+                        if text_edit is None:
+                            continue
+                        new_span = _extract_edit_span(text_edit)
+                        if new_span is None:
+                            continue
+                        existing = cleaned_edits_by_norm_abs.setdefault(norm_abs, [])
+                        duplicate = False
+                        overlapping = False
+                        for prev_te in existing:
+                            prev_span = _extract_edit_span(prev_te)
+                            if prev_span is None:
+                                continue
+                            if prev_span == new_span:
+                                duplicate = True
+                                break
+                            a, b = (prev_span[:4], new_span[:4]) if prev_span[:2] <= new_span[:2] else (new_span[:4], prev_span[:4])
+                            if _edits_overlap(a, b):
+                                overlapping = True
+                                break
+                        if duplicate or overlapping:
+                            continue
+                        existing.append(text_edit)
+                        if is_overloaded:
+                            added_new_import_in_file = True
+                        if norm_abs not in by_norm_abs:
+                            display_abs_by_norm_abs[norm_abs] = cand_abs
+                            target_uri = self._ls._resolve_file_uri(cand_rel) if in_repo else path_to_file_uri(cand_abs)
+                            if use_doc_changes:
+                                by_norm_abs[norm_abs] = {
+                                    "textDocument": {
+                                        "uri": target_uri,
+                                        "version": None,
+                                    },
+                                    "edits": [],
+                                }
+                            else:
+                                by_norm_abs[norm_abs] = target_uri
 
         def _sort_key(te: Any) -> tuple[int, int, int, int]:
             span = _extract_edit_span(te)

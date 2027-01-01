@@ -2308,3 +2308,275 @@ def test_real_lspserver_rename_unresolved_param_type_raises_actionable_error(
 
     leaked = _list_lspserver_pids() - before_pids
     assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
+
+
+def test_initialize_params_declare_did_change_watched_files_capability(tmp_path: Path) -> None:
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+
+    sdk = tmp_path / "cangjie"
+    exe = _make_fake_sdk(sdk, system=platform.system())
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    lsp_settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(exe)}},
+    )
+    ls_lsp = CangjieLanguageServer(cfg, str(tmp_path), lsp_settings)
+    params_lsp = ls_lsp._create_initialize_params()
+    assert params_lsp["capabilities"]["workspace"]["didChangeWatchedFiles"] == {"dynamicRegistration": True}
+
+    cjls_bin = tmp_path / ("cjls.exe" if platform.system() == "Windows" else "cjls")
+    cjls_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if platform.system() != "Windows":
+        cjls_bin.chmod(cjls_bin.stat().st_mode | stat.S_IXUSR)
+    cjls_settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp_cjls"),
+        project_data_path=str(tmp_path / "proj_data_cjls"),
+        ls_specific_settings={"cangjie": {"backend": "cjls", "ls_path": str(cjls_bin)}},
+    )
+    ls_cjls = CangjieLanguageServer(cfg, str(tmp_path), cjls_settings)
+    params_cjls = ls_cjls._create_initialize_params()
+    assert params_cjls["capabilities"]["workspace"]["didChangeWatchedFiles"] == {"dynamicRegistration": True}
+
+
+def test_lspserver_sync_file_system_changes_handles_create_modify_delete_and_open_buffers(
+    tmp_path: Path,
+) -> None:
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.project import path_to_file_uri
+
+    sdk = tmp_path / "cangjie"
+    exe = _make_fake_sdk(sdk, system=platform.system())
+    repo = (tmp_path / "sync_repo").resolve()
+    (repo / "src").mkdir(parents=True)
+    (repo / "cjpm.toml").write_text(
+        '[package]\nname = "syncdemo"\nversion = "0.1.0"\nsrc-dir = "src"\n',
+        encoding="utf-8",
+    )
+    file_a = repo / "src" / "a.cj"
+    file_a.write_text("package syncdemo\npublic func foo(): Int64 { return 1 }\n", encoding="utf-8")
+    file_b = repo / "src" / "b.cj"
+    file_b.write_text("package syncdemo\npublic func bar(): Int64 { return foo() }\n", encoding="utf-8")
+    uri_a = path_to_file_uri(file_a)
+
+    events: list[tuple[str, object]] = []
+
+    class RecordingNotify:
+        def did_change_watched_files(self, params):
+            events.append(("watched", params))
+
+        def did_open_text_document(self, params):
+            events.append(("open", params))
+
+        def did_change_text_document(self, params):
+            events.append(("change", params))
+
+        def did_save_text_document(self, params):
+            events.append(("save", params))
+
+        def did_close_text_document(self, params):
+            events.append(("close", params))
+
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(exe)}},
+    )
+    ls = CangjieLanguageServer(cfg, str(repo), settings)
+    ls.is_running = lambda: True  # type: ignore[method-assign]
+    ls.server = types.SimpleNamespace(
+        notify=RecordingNotify(),
+        is_running=lambda: True,
+        _process=None,
+    )
+    ls.open_file_buffers = {}
+    backend = ls._backend
+
+    # First call establishes baseline without sending notifications
+    assert backend.sync_file_system_changes() == 0
+    assert events == []
+
+    # Second call with no disk changes emits zero notifications
+    assert backend.sync_file_system_changes() == 0
+    assert events == []
+
+    # External modify to a.cj triggers watched(Changed=2) + open -> change(full text) -> save -> close
+    new_a_text = "package syncdemo\npublic func fooRenamed(): Int64 { return 1 }\n"
+    file_a.write_text(new_a_text, encoding="utf-8")
+    st_a = file_a.stat()
+    os.utime(file_a, ns=(st_a.st_atime_ns, st_a.st_mtime_ns + 5_000_000))
+
+    assert backend.sync_file_system_changes() == 1
+    assert [name for name, _ in events] == ["open", "change", "save", "close"]
+    v_open = events[0][1]["textDocument"]["version"]
+    v_chg = events[1][1]["textDocument"]["version"]
+    assert v_chg > v_open
+    assert events[1][1]["contentChanges"] == [{"text": new_a_text}]
+    assert events[2][1] == {"textDocument": {"uri": uri_a}}
+    assert events[3][1] == {"textDocument": {"uri": uri_a}}
+
+    # Modifying a.cj while open in open_file_buffers must be deferred until closed
+    events.clear()
+    deferred_text = "package syncdemo\npublic func fooDeferred(): Int64 { return 2 }\n"
+    file_a.write_text(deferred_text, encoding="utf-8")
+    st_a2 = file_a.stat()
+    os.utime(file_a, ns=(st_a2.st_atime_ns, st_a2.st_mtime_ns + 10_000_000))
+    ls.open_file_buffers[uri_a] = MagicMock(contents="in-memory")
+    assert backend.sync_file_system_changes() == 0
+    assert events == []
+
+    # Once closed, next sync picks up the deferred change with strictly increasing versions
+    ls.open_file_buffers.clear()
+    assert backend.sync_file_system_changes() == 1
+    assert [name for name, _ in events] == ["open", "change", "save", "close"]
+    assert events[0][1]["textDocument"]["version"] > v_chg
+
+    # Reentrancy guard prevents nested filesystem walks/notifications
+    events.clear()
+    file_c = repo / "src" / "c.cj"
+    file_c.write_text("package syncdemo\npublic func baz(): Int64 { return 3 }\n", encoding="utf-8")
+    uri_c = path_to_file_uri(file_c)
+    with backend._suppress_file_sync():
+        assert backend.sync_file_system_changes() == 0
+    assert events == []
+
+    # notify_files_created syncs newly created file with full-text doc cycle
+    ls.notify_files_created(["src/c.cj"])
+    assert [name for name, _ in events] == ["open", "change", "save", "close"]
+    assert events[0][1]["textDocument"]["uri"] == uri_c
+
+    # Deleting c.cj emits watched(Deleted=3) only (no doc cycle)
+    events.clear()
+    file_c.unlink()
+    assert backend.sync_file_system_changes() == 1
+    assert events == [("watched", {"changes": [{"uri": uri_c, "type": 3}]})]
+
+
+@pytest.mark.integration
+def test_real_lspserver_consecutive_external_write_renames_same_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from solidlsp import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID
+    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolved = resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    assert resolved.sdk_root is not None
+
+    proj = (tmp_path / "wen28_live").resolve()
+    (proj / "src" / "game").mkdir(parents=True)
+    (proj / "cjpm.toml").write_text(
+        '[package]\n  cjc-version = "1.2.1"\n  name = "w28"\n  output-type = "executable"\n  src-dir = "src"\n  version = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    level_file = proj / "src" / "game" / "level.cj"
+    level_file.write_text(
+        """package w28.game
+
+public class LevelDef {
+    public func numberAt(x: Int64): Int64 { return x }
+    public func maxNumber(): Int64 { return 9 }
+}
+""",
+        encoding="utf-8",
+    )
+    patrol_file = proj / "src" / "game" / "patrol.cj"
+    patrol_file.write_text(
+        """package w28.game
+
+public class PatrolGame {
+    public let level: LevelDef = LevelDef()
+    public func filled(): Int64 { return 1 }
+    public func isWin(): Bool {
+        return this.level.numberAt(1) == this.level.maxNumber() && this.filled() > 0
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (proj / "src" / "main.cj").write_text(
+        """package w28
+
+import w28.game.{PatrolGame, LevelDef}
+
+main(): Int64 {
+    let g = PatrolGame()
+    let _ = LevelDef()
+    return if (g.isWin()) { 0 } else { 1 }
+}
+""",
+        encoding="utf-8",
+    )
+
+    cjpm_env = build_lspserver_env(resolved.sdk_root, os.environ)
+    cjpm_bin = shutil.which("cjpm", path=cjpm_env.get("PATH"))
+    assert cjpm_bin is not None
+    assert subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, check=False).returncode == 0
+
+    before_pids = _list_lspserver_pids()
+    ls_cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver"}},
+    )
+    ls = SolidLanguageServer.create(ls_cfg, str(proj), timeout=60.0, solidlsp_settings=settings)
+    ls.start()
+    try:
+        # 1. Open/close patrol.cj via rename("filled") first (triggers upstream didChangeWatchedFiles-ignore bug).
+        fl, fc = _find_occurrences(patrol_file, "filled")[0]
+        edit1 = ls.request_rename_symbol_edit("src/game/patrol.cj", fl, fc, "filledCount")
+        assert _apply_workspace_edit_to_disk(edit1) == 2
+
+        # 2. Externally create a new caller file referencing maxNumber and verify references discover it immediately.
+        extra_file = proj / "src" / "game" / "extra.cj"
+        extra_file.write_text(
+            "package w28.game\npublic func readMax(ld: LevelDef): Int64 { return ld.maxNumber() }\n",
+            encoding="utf-8",
+        )
+        ml0, mc0 = _find_occurrences(level_file, "maxNumber")[0]
+        refs_with_extra = ls.request_references("src/game/level.cj", ml0, mc0)
+        assert any(r["relativePath"].replace(os.sep, "/").endswith("src/game/extra.cj") for r in refs_with_extra)
+
+        # 3. Rename numberAt -> numberAtLongName (shifts maxNumber column on the shared line in patrol.cj).
+        nl, nc = _find_occurrences(level_file, "numberAt")[0]
+        edit2 = ls.request_rename_symbol_edit("src/game/level.cj", nl, nc, "numberAtLongName")
+        assert _apply_workspace_edit_to_disk(edit2) == 2
+
+        # 4. Immediately rename maxNumber -> maxNumberLongName in the SAME session without restarting.
+        ml, mc = _find_occurrences(level_file, "maxNumber")[0]
+        edit3 = ls.request_rename_symbol_edit("src/game/level.cj", ml, mc, "maxNumberLongName")
+        assert _apply_workspace_edit_to_disk(edit3) == 3
+
+        assert "this.level.numberAtLongName(1) == this.level.maxNumberLongName()" in patrol_file.read_text(encoding="utf-8")
+        assert "ld.maxNumberLongName()" in extra_file.read_text(encoding="utf-8")
+
+        # 5. Externally delete extra.cj and verify references drop it cleanly.
+        extra_file.unlink()
+        ml_after, mc_after = _find_occurrences(level_file, "maxNumberLongName")[0]
+        refs_after_del = ls.request_references("src/game/level.cj", ml_after, mc_after)
+        assert not any(r["relativePath"].replace(os.sep, "/").endswith("src/game/extra.cj") for r in refs_after_del)
+    finally:
+        ls.stop()
+
+    leaked = _list_lspserver_pids() - before_pids
+    assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
+
+    b_post = subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b_post.returncode == 0, f"cjpm build failed after same-session renames:\n{b_post.stdout}\n{b_post.stderr}"
