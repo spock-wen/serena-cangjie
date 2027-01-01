@@ -1734,6 +1734,7 @@ def test_cross_platform_uri_and_path_normalization(monkeypatch: pytest.MonkeyPat
 def test_resolve_abs_path_str_windows_symlinks_skip_non_links_and_unc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from serena_cangjie import lspserver as lsp_mod
     from serena_cangjie.lspserver import _resolve_abs_path_str
 
     link_path = r"c:\repo\src\pkg\a_link.cj"
@@ -1751,15 +1752,22 @@ def test_resolve_abs_path_str_windows_symlinks_skip_non_links_and_unc(
         islink_calls.append(p)
         return p in (link_path, ext_link_path)
 
-    def _fake_resolve(self: Path, strict: bool = False) -> Path:
-        assert strict is False
-        resolved_calls.append(str(self))
-        return Path(r"c:\repo\src\pkg\item.cj")
+    class _FakePath:
+        def __init__(self, raw: str | Path) -> None:
+            self._raw = str(raw)
+
+        def __str__(self) -> str:
+            return self._raw
+
+        def resolve(self, strict: bool = False) -> _FakePath:
+            assert strict is False
+            resolved_calls.append(self._raw)
+            return _FakePath(r"c:\repo\src\pkg\item.cj")
 
     with monkeypatch.context() as m:
         m.setattr(os, "name", "nt")
         m.setattr(os.path, "islink", _fake_islink)
-        m.setattr(Path, "resolve", _fake_resolve)
+        m.setattr(lsp_mod, "Path", _FakePath)
 
         # Symlink on Windows resolves to target and normalizes drive letter + separators
         assert _resolve_abs_path_str(link_path) == "C:/repo/src/pkg/item.cj"
