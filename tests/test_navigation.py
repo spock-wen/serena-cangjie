@@ -1681,6 +1681,16 @@ def test_scan_project_files_dedupes_in_repo_symlinks_and_prunes_unreadable_cache
     assert dc4 == 1
     assert len(cands4) == 1
 
+    # Also verify symlink target is resolved in _scan_project_files even when _resolve_abs_path_str
+    # does not itself resolve symlinks (guard against Windows ntpath.normpath regression).
+    from serena_cangjie import lspserver as lsp_mod
+
+    with monkeypatch.context() as m:
+        m.setattr(lsp_mod, "_resolve_abs_path_str", lambda raw: str(raw).replace("\\", "/"))
+        dc5, cands5 = backend._scan_project_files("srepo.pkg", "Item", {})
+    assert dc5 == 1
+    assert len(cands5) == 1
+
 
 def test_lspserver_and_cjls_start_server_reset_state_and_fail_fast_on_crash() -> None:
     from solidlsp.ls_exceptions import SolidLSPException

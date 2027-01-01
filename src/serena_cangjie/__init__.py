@@ -102,9 +102,12 @@ class CangjieLanguageServer(SolidLanguageServer):
 
     @override
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[Any]:
-        refs = super().request_references(relative_file_path, line, column)
+        base_refs_fn = super().request_references
+        refs = base_refs_fn(relative_file_path, line, column)
         if self._backend.kind == "lspserver":
-            return self._backend.augment_references(relative_file_path, line, column, refs)  # type: ignore[union-attr]
+            return self._backend.augment_references(
+                relative_file_path, line, column, refs, base_refs_fn=base_refs_fn
+            )  # type: ignore[union-attr]
         return refs
 
     @override

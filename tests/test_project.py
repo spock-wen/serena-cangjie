@@ -1729,3 +1729,302 @@ def test_cross_platform_uri_and_path_normalization(monkeypatch: pytest.MonkeyPat
         assert _resolve_abs_path_str("/Users/dev/sub/../a.cj") == "/Users/dev/a.cj"
         assert _resolve_abs_path_str("//Users/dev/a.cj") == "//Users/dev/a.cj"
         assert _resolve_abs_path_str("/") == "/"
+
+
+def test_resolve_abs_path_str_windows_symlinks_skip_non_links_and_unc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from serena_cangjie.lspserver import _resolve_abs_path_str
+
+    link_path = r"c:\repo\src\pkg\a_link.cj"
+    ext_link_path = r"\\?\c:\repo\src\pkg\z_link.cj"
+    regular_path = r"c:\repo\src\pkg\wp.cj"
+    unc_paths = (
+        r"\\server\share\a_link.cj",
+        "//server/share/a_link.cj",
+        r"\\?\UNC\server\share\a_link.cj",
+    )
+    resolved_calls: list[str] = []
+    islink_calls: list[str] = []
+
+    def _fake_islink(p: str) -> bool:
+        islink_calls.append(p)
+        return p in (link_path, ext_link_path)
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        assert strict is False
+        resolved_calls.append(str(self))
+        return Path(r"c:\repo\src\pkg\item.cj")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "name", "nt")
+        m.setattr(os.path, "islink", _fake_islink)
+        m.setattr(Path, "resolve", _fake_resolve)
+
+        # Symlink on Windows resolves to target and normalizes drive letter + separators
+        assert _resolve_abs_path_str(link_path) == "C:/repo/src/pkg/item.cj"
+        assert resolved_calls == [link_path]
+
+        # Extended-length drive symlink also resolves
+        resolved_calls.clear()
+        assert _resolve_abs_path_str(ext_link_path) == "C:/repo/src/pkg/item.cj"
+        assert resolved_calls == [ext_link_path]
+
+        # Non-symlink MUST NOT invoke Path.resolve() (avoids NTFS case canonicalization)
+        resolved_calls.clear()
+        assert _resolve_abs_path_str(regular_path) == "C:/repo/src/pkg/wp.cj"
+        assert resolved_calls == []
+
+        # UNC paths MUST NOT invoke os.path.islink() or Path.resolve()
+        islink_calls.clear()
+        resolved_calls.clear()
+        for unc in unc_paths:
+            assert _resolve_abs_path_str(unc) == "//server/share/a_link.cj"
+        assert islink_calls == []
+        assert resolved_calls == []
+
+
+def test_sdk106_empty_import_definition_fallback_and_module_boundary(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import path_to_file_uri
+
+    root = tmp_path.resolve()
+    mod_a = root / "mod_a"
+    mod_b = root / "mod_b"
+    mod_c = root / "mod_c"
+    for d in (mod_a / "src" / "model", mod_a / "src" / "cli", mod_b / "src", mod_c / "src"):
+        d.mkdir(parents=True)
+
+    wp_file = mod_a / "src" / "model" / "waypoint.cj"
+    wp_file.write_text("package demo.model\n\npublic class Waypoint {}\n", encoding="utf-8")
+    cli_file = mod_a / "src" / "cli" / "runner.cj"
+    cli_file.write_text(
+        "package demo.cli\n\nimport demo.model.Waypoint\n\npublic func run(p: Waypoint): Int64 { return 0 }\n",
+        encoding="utf-8",
+    )
+    dep_file = mod_b / "src" / "dep.cj"
+    dep_file.write_text(
+        "package dep\n\nimport demo.model.Waypoint\n\npublic func use(p: Waypoint): Int64 { return 1 }\n",
+        encoding="utf-8",
+    )
+    unrelated_file = mod_c / "src" / "entry.cj"
+    unrelated_file.write_text(
+        "package entry\n\nimport demo.model.Waypoint\n\npublic func stale(): Int64 { return 2 }\n",
+        encoding="utf-8",
+    )
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    fake_doc_syms = MagicMock()
+    fake_doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [{"name": "Waypoint", "kind": 5, "selectionRange": {"start": {"line": 2, "character": 13}}}],
+    )
+    fake_ls.request_document_symbols.return_value = fake_doc_syms
+
+    target_def = [
+        {
+            "relativePath": "mod_a/src/model/waypoint.cj",
+            "range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 21}},
+        }
+    ]
+
+    # Simulate SDK 1.0.6: definition works on declaration, returns [] (null) on all import lines.
+    def _sdk106_def(rel: str, line: int, _col: int):
+        rel_norm = rel.replace(os.sep, "/")
+        if rel_norm == "mod_a/src/model/waypoint.cj" and line == 2:
+            return target_def
+        return []
+
+    fake_ls.request_definition.side_effect = _sdk106_def
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
+    backend._record_module_roots_from_init_options(
+        {
+            "multiModuleOption": {
+                path_to_file_uri(mod_a): {
+                    "name": "mod_a",
+                    "src_path": path_to_file_uri(mod_a / "src"),
+                    "requires": {},
+                },
+                path_to_file_uri(mod_b): {
+                    "name": "mod_b",
+                    "src_path": path_to_file_uri(mod_b / "src"),
+                    "requires": {"mod_a": {"path": path_to_file_uri(mod_a)}},
+                },
+                path_to_file_uri(mod_c): {
+                    "name": "mod_c",
+                    "src_path": path_to_file_uri(mod_c / "src"),
+                    "requires": {},
+                },
+            }
+        }
+    )
+
+    # Same module (mod_a) and dependent module (mod_b) accept null import def; unrelated mod_c is rejected.
+    refs = backend.augment_references("mod_a/src/model/waypoint.cj", 2, 13, [])
+    ref_rels = sorted(r["relativePath"].replace(os.sep, "/") for r in refs)
+    assert ref_rels == ["mod_a/src/cli/runner.cj", "mod_b/src/dep.cj"]
+
+    base_edit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": path_to_file_uri(wp_file), "version": 1},
+                "edits": [
+                    {
+                        "range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 21}},
+                        "newText": "RoutePoint",
+                    }
+                ],
+            }
+        ]
+    }
+    augmented = backend.augment_rename_edit("mod_a/src/model/waypoint.cj", 2, 13, "RoutePoint", base_edit)
+    edited_uris = sorted(dc["textDocument"]["uri"] for dc in augmented["documentChanges"])
+    assert edited_uris == sorted(
+        [path_to_file_uri(wp_file), path_to_file_uri(cli_file), path_to_file_uri(dep_file)]
+    )
+
+    # Non-empty mismatch on import line MUST still be rejected.
+    wrong_def = [
+        {
+            "relativePath": "mod_c/src/entry.cj",
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}},
+        }
+    ]
+    fake_ls.request_definition.side_effect = (
+        lambda rel, line, _col: target_def if rel.replace(os.sep, "/") == "mod_a/src/model/waypoint.cj" else wrong_def
+    )
+    assert backend.augment_references("mod_a/src/model/waypoint.cj", 2, 13, []) == []
+
+    # RPC error on import line MUST still be rejected.
+    def _error_on_import(rel: str, _line: int, _col: int):
+        if rel.replace(os.sep, "/") == "mod_a/src/model/waypoint.cj":
+            return target_def
+        raise RuntimeError("-32603 internal error")
+
+    fake_ls.request_definition.side_effect = _error_on_import
+    assert backend.augment_references("mod_a/src/model/waypoint.cj", 2, 13, []) == []
+
+
+def test_sdk106_class_references_merges_explicit_init_ctors(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import path_to_file_uri
+
+    root = tmp_path.resolve()
+    (root / "src" / "model").mkdir(parents=True)
+    (root / "src" / "service").mkdir(parents=True)
+    wp_file = root / "src" / "model" / "waypoint.cj"
+    wp_file.write_text(
+        "package demo.model\n\n"
+        "public class Waypoint {\n"
+        "    public let lat: Float64\n"
+        "    public init(lat: Float64) { this.lat = lat }\n"
+        "    public init() { this.lat = 0.0 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Wildcard import only -> no explicit import candidates, yet ctor calls must still be merged!
+    svc_file = root / "src" / "service" / "router.cj"
+    svc_file.write_text(
+        "package demo.service\n\nimport demo.model.*\n\n"
+        "public func make(): Waypoint {\n"
+        "    let _ = Waypoint()\n"
+        "    return Waypoint(1.0)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    fake_ls.request_definition.return_value = [
+        {
+            "relativePath": "src/model/waypoint.cj",
+            "range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 21}},
+        }
+    ]
+    fake_doc_syms = MagicMock()
+    fake_doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [
+            {
+                "name": "Waypoint",
+                "kind": 5,
+                "selectionRange": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 21}},
+                "children": [
+                    {
+                        "name": "lat",
+                        "kind": 13,
+                        "detail": "Float64, public",
+                        "selectionRange": {"start": {"line": 3, "character": 15}},
+                    },
+                    {
+                        "name": "init(Float64): Waypoint",
+                        "kind": 12,
+                        "detail": "public, constructor",
+                        "selectionRange": {"start": {"line": 4, "character": 11}},
+                    },
+                    {
+                        "name": "init(): Waypoint",
+                        "kind": 12,
+                        "detail": "public, constructor",
+                        "selectionRange": {"start": {"line": 5, "character": 11}},
+                    },
+                ],
+            }
+        ],
+    )
+    fake_ls.request_document_symbols.return_value = fake_doc_syms
+
+    type_ref = {
+        "uri": path_to_file_uri(svc_file),
+        "absolutePath": str(svc_file),
+        "relativePath": "src/service/router.cj",
+        "range": {"start": {"line": 4, "character": 20}, "end": {"line": 4, "character": 28}},
+    }
+    ctor_ref_1 = {
+        "uri": path_to_file_uri(svc_file),
+        "absolutePath": str(svc_file),
+        "relativePath": "src/service/router.cj",
+        "range": {"start": {"line": 6, "character": 11}, "end": {"line": 6, "character": 19}},
+    }
+    ctor_ref_0 = {
+        "uri": path_to_file_uri(svc_file),
+        "absolutePath": str(svc_file),
+        "relativePath": "src/service/router.cj",
+        "range": {"start": {"line": 5, "character": 12}, "end": {"line": 5, "character": 20}},
+    }
+    queried: list[tuple[str, int, int]] = []
+
+    def _base_refs(rel: str, line: int, col: int):
+        queried.append((rel.replace(os.sep, "/"), line, col))
+        if (line, col) == (4, 11):
+            return [ctor_ref_1, type_ref]  # includes duplicate type_ref to test dedup
+        if (line, col) == (5, 11):
+            return [ctor_ref_0]
+        return []
+
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
+    merged = backend.augment_references(
+        "src/model/waypoint.cj", 2, 13, [type_ref], base_refs_fn=_base_refs
+    )
+    assert queried == [("src/model/waypoint.cj", 4, 11), ("src/model/waypoint.cj", 5, 11)]
+    coords = sorted((r["relativePath"].replace(os.sep, "/"), r["range"]["start"]["line"], r["range"]["start"]["character"]) for r in merged)
+    assert coords == [
+        ("src/service/router.cj", 4, 20),
+        ("src/service/router.cj", 5, 12),
+        ("src/service/router.cj", 6, 11),
+    ]

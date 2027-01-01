@@ -368,8 +368,8 @@ def _build_missing_error(
             "Why: cjls was not found on PATH or in common installation directories.",
             "Next steps:",
             f"  1. {CJLS_INSTALL_GUIDANCE}",
-            "  2. Put cjls on PATH (or under ~/.local/bin, ~/.cargo/bin, or ~/.local/share/cjls), "
-            "or set ls_specific_settings.cangjie.ls_path to your cjls executable.",
+            "  2. Put cjls on PATH (or under ~/.local/bin, ~/.cargo/bin, ~/.local/share/cjls, "
+            "or ~/.local/share/cjls/bin), or set ls_specific_settings.cangjie.ls_path to your cjls executable.",
             f"  3. Optional alternative for trusted repositories only: download the official Cangjie SDK "
             f"from {OFFICIAL_SDK_DOWNLOAD_URL}, set CANGJIE_HOME, and use backend='auto' or 'lspserver':",
             *_build_platform_env_steps(system),

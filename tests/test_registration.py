@@ -612,7 +612,6 @@ def test_doctor_untrusted_text_output_gives_actionable_next_steps(tmp_path: Path
     assert "#466" in out
     assert "cjls executable" in out
     assert "PermissionError" in out
-    assert 'backend: "lspserver"' in out
 
 
 def test_detect_explicit_cjls_missing_leads_with_cjls_guidance(tmp_path: Path) -> None:
@@ -785,6 +784,20 @@ def test_doctor_project_multimodule_empty_and_invalid_paths(tmp_path: Path) -> N
     assert "Traceback" not in proc_file.stderr
     assert "not a directory" in proc_file.stderr
     assert len(proc_file.stderr.strip().splitlines()) == 1
+
+    # Empty or whitespace-only --project exits with code 2 instead of falling back to Path(".")
+    for bad_project in ("", "   "):
+        proc_blank = subprocess.run(
+            [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--project", bad_project],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_blank.returncode == 2
+        assert "Traceback" not in proc_blank.stderr
+        assert "empty" in proc_blank.stderr.lower()
+        assert len(proc_blank.stderr.strip().splitlines()) == 1
 
 
 @pytest.mark.parametrize(

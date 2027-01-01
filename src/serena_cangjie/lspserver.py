@@ -25,8 +25,10 @@ from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from .detect import MACRO_SECURITY_WARNING, ResolvedBackend, build_lspserver_env
 from .project import (
     _is_windows_path,
+    _is_windows_unc_posix,
     _mask_comments_and_strings,
     _normalize_windows_posix_path,
+    _strip_windows_extended_prefix,
     abs_path_from_uri,
     build_project_init_options,
     count_top_level_declarations,
@@ -403,9 +405,16 @@ def _norm_abs_key(abs_path: str | Path, *, case_insensitive: bool) -> str:
     return raw.casefold() if case_insensitive else raw
 
 
+def _is_windows_unc(raw: str) -> bool:
+    stripped = _strip_windows_extended_prefix(raw)
+    return stripped.startswith("\\\\") or _is_windows_unc_posix(stripped)
+
+
 def _resolve_abs_path_str(raw: str | Path) -> str:
     text = str(raw)
     if _is_windows_path(text):
+        if os.name == "nt" and not _is_windows_unc(text) and os.path.islink(text):
+            text = str(Path(text).resolve(strict=False))
         return _normalize_windows_posix_path(text)
     if os.name == "nt" and text.startswith("/"):
         return posixpath.normpath(text)
@@ -622,16 +631,52 @@ def _is_top_level_decl_at(text: str, line: int, u16_col: int, old_name: str) -> 
     )
 
 
-def _is_top_level_root_symbol(doc_symbols: Any, def_line: int, def_col: int) -> bool | None:
-    """Return True/False when root symbols are available, or None if unavailable."""
+_CLASS_OR_STRUCT_KINDS = frozenset({5, 23})
+
+
+def _extract_ctor_positions(sym: Mapping[str, Any]) -> list[tuple[int, int]]:
+    """Return ``(line, character)`` positions of explicit ``init`` constructor children."""
+    if sym.get("kind") not in _CLASS_OR_STRUCT_KINDS:
+        return []
+    children = sym.get("children")
+    if not isinstance(children, list):
+        return []
+    positions: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for child in children:
+        if not isinstance(child, Mapping):
+            continue
+        detail = str(child.get("detail") or "").lower()
+        name = str(child.get("name") or "")
+        if "constructor" not in detail and name != "init" and not name.startswith("init("):
+            continue
+        rng = child.get("selectionRange") or child.get("range")
+        if not isinstance(rng, Mapping):
+            continue
+        start = rng.get("start")
+        if not isinstance(start, Mapping):
+            continue
+        cln, cch = start.get("line"), start.get("character")
+        if _is_int(cln) and _is_int(cch):
+            pos = (cln, cch)
+            if pos not in seen:
+                seen.add(pos)
+                positions.append(pos)
+    return positions
+
+
+def _inspect_root_symbol(
+    doc_symbols: Any, def_line: int, def_col: int
+) -> tuple[bool | None, list[tuple[int, int]]]:
+    """Return ``(is_root, ctor_positions)`` when root symbols are available, else ``(None, [])``."""
     if doc_symbols is None or not hasattr(doc_symbols, "get_all_symbols_and_roots"):
-        return None
+        return None, []
     try:
         _all_syms, root_syms = doc_symbols.get_all_symbols_and_roots()
     except Exception:
-        return None
+        return None, []
     if not isinstance(root_syms, list) or not root_syms:
-        return None
+        return None, []
     for sym in root_syms:
         if not isinstance(sym, dict):
             continue
@@ -643,8 +688,14 @@ def _is_top_level_root_symbol(doc_symbols: Any, def_line: int, def_col: int) -> 
             continue
         if _is_int(start.get("line")) and _is_int(start.get("character")):
             if start["line"] == def_line and start["character"] == def_col:
-                return True
-    return False
+                return True, _extract_ctor_positions(sym)
+    return False, []
+
+
+def _is_top_level_root_symbol(doc_symbols: Any, def_line: int, def_col: int) -> bool | None:
+    """Return True/False when root symbols are available, or None if unavailable."""
+    is_root, _ctors = _inspect_root_symbol(doc_symbols, def_line, def_col)
+    return is_root
 
 
 class OfficialLspServerBackend:
@@ -671,6 +722,8 @@ class OfficialLspServerBackend:
         self._idle.set()
         self._module_roots: list[Path] | None = None
         self._module_src_roots: list[Path] = []
+        self._declared_module_roots: list[tuple[str, str]] = []
+        self._module_root_requires: dict[str, set[str]] = {}
         self._allowed_roots_cache_key: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
         self._allowed_roots_cache: list[tuple[Path, str, str]] = []
         self._file_scan_cache: dict[
@@ -763,19 +816,28 @@ class OfficialLspServerBackend:
         repo_root = Path(_resolve_abs_path_str(self._ls.repository_root_path))
         mod_roots: list[Path] = [repo_root]
         src_roots: list[Path] = []
+        declared_mod_roots: list[tuple[str, str]] = []
+        mod_requires: dict[str, set[str]] = {}
         seen_mod = {_norm_abs_key(repo_root, case_insensitive=self._case_insensitive)}
+        seen_declared: set[str] = set()
         seen_src: set[str] = set()
 
         mm = init_opts.get("multiModuleOption") if isinstance(init_opts, Mapping) else None
         if isinstance(mm, Mapping):
             for mod_uri, mod_entry in mm.items():
+                mod_key: str | None = None
                 if isinstance(mod_uri, str):
                     mod_abs = abs_path_from_uri(mod_uri)
                     if mod_abs:
-                        key = _norm_abs_key(mod_abs, case_insensitive=self._case_insensitive)
-                        if key not in seen_mod:
-                            seen_mod.add(key)
+                        norm_mod = _norm_resolved_str(_resolve_abs_path_str(mod_abs))
+                        mod_key = norm_mod.casefold() if self._case_insensitive else norm_mod
+                        if mod_key not in seen_declared:
+                            seen_declared.add(mod_key)
+                            declared_mod_roots.append((norm_mod, mod_key))
+                        if mod_key not in seen_mod:
+                            seen_mod.add(mod_key)
                             mod_roots.append(Path(mod_abs))
+                        mod_requires.setdefault(mod_key, set())
                 if isinstance(mod_entry, Mapping):
                     raw_src = mod_entry.get("src_path")
                     if isinstance(raw_src, str):
@@ -785,11 +847,64 @@ class OfficialLspServerBackend:
                             if key not in seen_src:
                                 seen_src.add(key)
                                 src_roots.append(Path(src_abs))
+                    raw_reqs = mod_entry.get("requires")
+                    if mod_key is not None and isinstance(raw_reqs, Mapping):
+                        for req_entry in raw_reqs.values():
+                            if not isinstance(req_entry, Mapping):
+                                continue
+                            req_uri = req_entry.get("path")
+                            if not isinstance(req_uri, str):
+                                continue
+                            req_abs = abs_path_from_uri(req_uri)
+                            if req_abs:
+                                norm_req = _norm_resolved_str(_resolve_abs_path_str(req_abs))
+                                req_key = norm_req.casefold() if self._case_insensitive else norm_req
+                                mod_requires[mod_key].add(req_key)
 
+        declared_mod_roots.sort(key=lambda item: len(item[0]), reverse=True)
         self._module_roots = mod_roots
         self._module_src_roots = src_roots
+        self._declared_module_roots = declared_mod_roots
+        self._module_root_requires = mod_requires
         self._allowed_roots_cache_key = None
         self._allowed_roots_cache = []
+
+    def _find_owning_module_key(self, abs_path: str | Path) -> str | None:
+        self._ensure_module_roots_loaded()
+        raw_abs = _norm_resolved_str(_resolve_abs_path_str(abs_path))
+        cmp_abs = raw_abs.casefold() if self._case_insensitive else raw_abs
+        if self._declared_module_roots:
+            for mod_raw, mod_cmp in self._declared_module_roots:
+                if _relative_parts_from_resolved(raw_abs, cmp_abs, mod_raw, mod_cmp) is not None:
+                    return mod_cmp
+            return None
+        repo_raw = _norm_resolved_str(_resolve_abs_path_str(self._ls.repository_root_path))
+        repo_cmp = repo_raw.casefold() if self._case_insensitive else repo_raw
+        if _relative_parts_from_resolved(raw_abs, cmp_abs, repo_raw, repo_cmp) is not None:
+            return repo_cmp
+        return None
+
+    def _is_module_reachable(self, cand_abs: str | Path, def_abs: str | Path) -> bool:
+        """Return True if ``cand_abs`` belongs to ``def_abs``'s module or transitively requires it."""
+        cand_mod = self._find_owning_module_key(cand_abs)
+        def_mod = self._find_owning_module_key(def_abs)
+        if cand_mod is None or def_mod is None:
+            return False
+        if cand_mod == def_mod:
+            return True
+        stack = [cand_mod]
+        visited: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            for req in self._module_root_requires.get(cur, ()):
+                if req == def_mod:
+                    return True
+                if req not in visited:
+                    stack.append(req)
+        return False
 
     def _ensure_module_roots_loaded(self) -> tuple[list[Path], list[Path]]:
         if self._module_roots is None:
@@ -924,6 +1039,8 @@ class OfficialLspServerBackend:
             self._idle.set()
         self._module_roots = None
         self._module_src_roots = []
+        self._declared_module_roots = []
+        self._module_root_requires = {}
         self._allowed_roots_cache_key = None
         self._allowed_roots_cache = []
         self._file_scan_cache.clear()
@@ -1061,7 +1178,9 @@ class OfficialLspServerBackend:
             log.warning("is_ignored_path failed for %s: %s", rel_path, exc)
             return False
 
-    def _safe_request_definition(self, rel_path: str, line: int, column: int) -> list[Any]:
+    def _safe_request_definition_with_status(
+        self, rel_path: str, line: int, column: int
+    ) -> tuple[list[Any], bool]:
         if not _is_ls_alive(self._ls):
             raise _make_terminated_exception(
                 self._ls, "Official Cangjie LSPServer is not running during definition lookup."
@@ -1072,8 +1191,12 @@ class OfficialLspServerBackend:
             if _is_server_terminated_error(self._ls, exc):
                 raise
             log.warning("request_definition failed for %s:%d:%d during import sync: %s", rel_path, line, column, exc)
-            return []
-        return defs if isinstance(defs, list) else []
+            return [], False
+        return (defs if isinstance(defs, list) else []), True
+
+    def _safe_request_definition(self, rel_path: str, line: int, column: int) -> list[Any]:
+        defs, _ok = self._safe_request_definition_with_status(rel_path, line, column)
+        return defs
 
     def _resolve_import_target_info(
         self,
@@ -1116,6 +1239,7 @@ class OfficialLspServerBackend:
             return _is_top_level_decl_at(def_text, def_line, def_col, old_name)
 
         in_repo = _is_within_root(def_abs, repo_root, case_insensitive=self._case_insensitive)
+        ctor_positions: list[tuple[int, int]] = []
         if not in_repo:
             if not _lexical_top_level_ok():
                 return None
@@ -1132,7 +1256,7 @@ class OfficialLspServerBackend:
                     log.warning("request_document_symbols failed for %s during import sync: %s", def_rel, exc)
                     return None
             else:
-                is_root = _is_top_level_root_symbol(doc_symbols, def_line, def_col)
+                is_root, ctor_positions = _inspect_root_symbol(doc_symbols, def_line, def_col)
                 if is_root is False:
                     return None
                 if is_root is None and count_top_level_declarations(def_text, old_name) == 0:
@@ -1143,6 +1267,9 @@ class OfficialLspServerBackend:
             "target_pkg": target_pkg,
             "def_key": (def_norm_abs, def_line, def_col),
             "def_abs": def_abs,
+            "def_rel": def_rel,
+            "def_in_repo": in_repo,
+            "ctor_positions": ctor_positions,
         }
 
     def _scan_project_files(
@@ -1258,7 +1385,10 @@ class OfficialLspServerBackend:
                     if not filename.endswith(".cj"):
                         continue
                     file_path = cur_dir / filename
-                    _visit(file_path, pre_resolved=not file_path.is_symlink())
+                    if file_path.is_symlink():
+                        _visit(file_path.resolve(strict=False))
+                    else:
+                        _visit(file_path, pre_resolved=True)
 
         # Include any unsaved in-memory .cj buffers not present on disk.
         for _norm_abs, (buf_abs, _contents) in open_map.items():
@@ -1278,9 +1408,17 @@ class OfficialLspServerBackend:
         cand_rel: str,
         desc: Mapping[str, Any],
         def_key: tuple[str, int, int],
+        *,
+        allow_empty_fallback: bool = False,
     ) -> bool:
         repo_root = _resolve_abs_path_str(self._ls.repository_root_path)
-        imp_defs = self._safe_request_definition(cand_rel, desc["line"], desc["start"])
+        imp_defs, ok = self._safe_request_definition_with_status(cand_rel, desc["line"], desc["start"])
+        if not ok:
+            return False
+        if not imp_defs:
+            # Official SDK 1.0.6 LSPServer returns null on every import statement; callers may
+            # allow fallback only for uniquely declared symbols within reachable module boundaries.
+            return allow_empty_fallback
         for loc in imp_defs:
             parsed = _parse_location_abs(loc, repo_root=repo_root, case_insensitive=self._case_insensitive)
             if parsed is not None and (parsed[0], parsed[2], parsed[3]) == def_key:
@@ -1293,20 +1431,21 @@ class OfficialLspServerBackend:
         line: int,
         column: int,
         refs: list[Any],
+        *,
+        base_refs_fn: Any | None = None,
     ) -> list[Any]:
-        """Append definition-verified explicit import locations missing from LSPServer refs.
+        """Append missing constructor calls and definition-verified explicit import locations.
 
-        When the target package contains overloaded top-level declarations with the same name,
-        shared ``import pkg.name`` statements are intentionally omitted so references for one
-        overload are not polluted by imports shared with other overloads.
+        On SDK 1.0.6, ``textDocument/references`` on a class/struct omits constructor calls and
+        ``textDocument/definition`` returns ``null`` on ``import`` statements. Explicit ``init``
+        child references are merged (deduplicated) when ``base_refs_fn`` is provided. When the
+        target package contains overloaded top-level declarations with the same name, shared
+        ``import pkg.name`` statements are intentionally omitted so references for one overload
+        are not polluted by imports shared with other overloads.
         """
         open_map = self._get_open_buffer_map()
         info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
         if info is None:
-            return refs
-
-        decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
-        if decl_count > 1 or not candidates:
             return refs
 
         repo_root = _resolve_abs_path_str(self._ls.repository_root_path)
@@ -1317,12 +1456,52 @@ class OfficialLspServerBackend:
                 seen.add((parsed[0], parsed[2], parsed[3]))
 
         result = list(refs)
+        ctor_positions = info.get("ctor_positions") or ()
+        if base_refs_fn is not None and info.get("def_in_repo") and ctor_positions:
+            for cln, cch in ctor_positions:
+                if not _is_ls_alive(self._ls):
+                    raise _make_terminated_exception(
+                        self._ls, "Official Cangjie LSPServer is not running during constructor references lookup."
+                    )
+                try:
+                    ctor_refs = base_refs_fn(info["def_rel"], cln, cch)
+                except Exception as exc:
+                    if _is_server_terminated_error(self._ls, exc):
+                        raise
+                    log.warning(
+                        "request_references failed for constructor %s:%d:%d: %s",
+                        info["def_rel"],
+                        cln,
+                        cch,
+                        exc,
+                    )
+                    continue
+                if not isinstance(ctor_refs, list):
+                    continue
+                for r in ctor_refs:
+                    parsed = _parse_location_abs(r, repo_root=repo_root, case_insensitive=self._case_insensitive)
+                    if parsed is None:
+                        continue
+                    key = (parsed[0], parsed[2], parsed[3])
+                    if key not in seen:
+                        seen.add(key)
+                        result.append(r)
+
+        decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
+        if decl_count > 1 or not candidates:
+            return result
+
         for norm_abs, cand_abs, cand_rel, in_repo, _cand_text, descs in candidates:
             for desc in descs:
                 key = (norm_abs, desc["line"], desc["start"])
                 if key in seen:
                     continue
-                if in_repo and not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
+                if in_repo and not self._verify_descriptor_matches_def(
+                    cand_rel,
+                    desc,
+                    info["def_key"],
+                    allow_empty_fallback=self._is_module_reachable(cand_abs, info["def_abs"]),
+                ):
                     continue
                 seen.add(key)
                 uri = self._ls._resolve_file_uri(cand_rel) if in_repo else path_to_file_uri(cand_abs)
@@ -1497,7 +1676,12 @@ class OfficialLspServerBackend:
                     if is_overloaded and added_new_import_in_file:
                         break
                     if not is_overloaded and in_repo:
-                        if not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
+                        if not self._verify_descriptor_matches_def(
+                            cand_rel,
+                            desc,
+                            info["def_key"],
+                            allow_empty_fallback=self._is_module_reachable(cand_abs, info["def_abs"]),
+                        ):
                             continue
                     text_edit = self._build_import_text_edit(
                         is_overloaded=is_overloaded,

@@ -85,7 +85,26 @@ On macOS, SolidLSP launches subprocesses via `/bin/sh -c` (`shell=True`), which 
 
 - Download the prebuilt **`v0.6.0`** release from <https://github.com/ide4cj/cjls/releases/tag/v0.6.0> and verify its checksum against **`SHA256SUMS`**.
 - **`v0.8.0` has no prebuilt release binaries.**
-- **macOS warning**: see `ide4cj/cjls` issue **#466** for known `SIGSEGV` crashes on macOS.
+- **Linux requirement (D2):** the prebuilt `cjls v0.6.0` Linux binary requires **glibc ≥ 2.38** (Ubuntu 20.04 / glibc 2.31 cannot launch it natively; Ubuntu 22.04+ / glibc ≥ 2.38 or a newer glibc loader is required).
+- **macOS warning**: see `ide4cj/cjls` issue **#466** for known `SIGSEGV` crashes on macOS (not reproduced in WEN-23 live tests of `v0.6.0` across single-/multi-package projects and SDK 1.0.6 / 1.2.1 environments, kept here as an upstream tracking note).
+
+## Platform & Backend Verification Matrix (Verified on Real Machines)
+
+Verified in **WEN-23** against adapter commit `3d3f26d6` (using official SHA256-verified SDK `1.0.6`, desktop SDK `1.2.1`, and `ide4cj/cjls v0.6.0` release binaries), plus post-fix **D1** live re-verification on macOS arm64 SDK `1.0.6` and `sdk-ohos-1.2.1`:
+
+| Platform | SDK 1.2.1 (desktop) + `LSPServer` | `cjls v0.6.0` | SDK 1.0.6 LTS + `LSPServer` | `auto` & Fail-Closed |
+| --- | --- | --- | --- | --- |
+| macOS arm64 (`27.3`, Py 3.13) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`; `sdk-ohos-1.2.1` also Pass) | Pass (single & multi-pkg `refs 8/8`; `#466` SIGSEGV not reproduced) | **Pre-fix (WEN-23):** multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). **Post-fix (this commit):** Pass (single/alias/overload/multi-subdir & `WEN-23` 9-occ fixture: `refs 8/8`, `rename 9/9`, build `0/0`; 12-occ fixture: `refs 11/11`, `rename 12/12`, build `0/0`) | Pass (trusted→`LSPServer`, untrusted+`cjls`→`cjls` w/ `macroExpansion=false`, untrusted-only→fail-closed) |
+| Linux x64 (Ubuntu 20.04 / glibc 2.31, Py 3.12) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`) | **D2:** native launch fails (`GLIBC_2.32/2.34/2.38 not found`); Pass with glibc 2.39 loader shim (single & multi-pkg `refs 8/8`) | **Pre-fix (WEN-23):** single Pass, multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). Post-fix not yet re-run on Linux | Pass (untrusted+`cjls` selects `cjls` w/ `macroExpansion=false`; native exec blocked by D2 on glibc < 2.38) |
+| Windows 11 x64 (`NT 10.0.26300`, Py 3.12) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`; preinstalled 1.1.3 single-pkg Pass) | Pass (single & multi-pkg `refs 8/8`, `macroExpansion=false`) | **Pre-fix (WEN-23):** single Pass, multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). Post-fix not yet re-run on Windows | Pass (trusted→`LSPServer`, untrusted+`cjls`→`cjls`, untrusted-only→fail-closed) |
+
+### Upstream SDK 1.0.6 `LSPServer` Notes (`D1` Root Cause & Residual Boundary)
+
+- **Root cause (confirmed via raw JSON-RPC against SHA256-verified `cangjie-sdk-mac-aarch64-1.0.6.tar.gz`):**
+  1. `textDocument/definition` (plus `hover` and `references`) returns `null` on every `import` statement (single, brace, and alias imports; class/struct/func), whereas SDK 1.2.1 resolves them. The adapter now accepts an empty (`null`→`[]`, non-error) import-definition response **only** for uniquely declared non-private top-level symbols whose importing file belongs to the same module or transitively `requires` the defining module (non-empty mismatches and RPC errors are still rejected).
+  2. `textDocument/references` on a `class`/`struct` declaration omits constructor calls (`Waypoint(...)`) in SDK 1.0.6. The adapter now merges deduplicated `textDocument/references` results from explicit `init(...)` constructor children reported by `documentSymbol` (fixing `refs` to `8/8` / `11/11`).
+- **Residual upstream boundary:** For classes with only an **implicit default constructor** (no explicit `init` child in `documentSymbol`, e.g. `PlainBox`), `textDocument/references` at the class declaration omits constructor invocations (`PlainBox()`) on both SDK 1.0.6 and `sdk-ohos-1.2.1` (verified `0` hits when no type annotations exist). `textDocument/rename` on SDK 1.0.6 still covers implicit constructor invocations.
+- **`WEN-23` note:** `cjls` `rename` was not exercised in WEN-23 (only `documentSymbol`/`definition`/`references`); `D2` affects `cjls v0.6.0` Linux prebuilt binaries on hosts with glibc < 2.38.
 
 ## Real-World Verification & Benchmarks (Before vs After)
 
@@ -96,7 +115,7 @@ Repository layout: no root `cjpm.toml`, containing 3 submodules — `engine/shar
 | Metric | Before (`v0.1.0`, no `multiModuleOption` / import sync) | After |
 | --- | --- | --- |
 | Git-root module discovery | Returned `0` references without a root `cjpm.toml` | Auto-discovers all `3` submodules from the git root |
-| Cross-package `find_references` (`Cell` in `shared`) | Missed explicit `import` statements | **78/78** references in `shared` (**212** total across `shared` + `shared-test`) |
+| Cross-module `find_references` (`Cell` in `shared` + `shared-test`) | Missed explicit `import` statements | **78/78** references in `shared` (**212** total across `shared` + `shared-test`) |
 | Cross-module `rename_symbol` | Missed external `../shared` brace imports; `cjpm build` / `cjpm test` failed (`exit 1`) | Applies **213** edits (including external `../shared` brace imports); `cjpm build` (`rc=0`) and `cjpm test` (**66/66** passed) |
 | Serena git-root `rename_symbol` | Failed without root `cjpm.toml` / import sync | Both `cjpm build` and `cjpm test` pass; unrelated `entry` module untouched |
 
@@ -142,7 +161,8 @@ pytest -m integration         # real LSPServer integration smoke test
 
 ## Known Limitations (v0.1.0)
 
-- The `cjls` backend protocol handling (`cjls/load/` progress wait, `cjls/binarySourceRoots` suppression, untrusted `macroExpansion = false` sanitization, timeout alignment) is covered by **unit tests only**; no real `cjls` binary was present for live process smoke testing in v0.1.0.
+- `cjls v0.6.0` live tests in WEN-23 covered `documentSymbol`/`definition`/`references` and untrusted `macroExpansion = false` across macOS, Linux (with glibc 2.39 shim), and Windows; `cjls` `rename` was not live-tested, and prebuilt Linux `cjls v0.6.0` requires **glibc ≥ 2.38** (D2).
+- On SDK 1.0.6 (and `sdk-ohos-1.2.1`), `textDocument/references` on a class declaration with only an implicit default constructor (no explicit `init` in `documentSymbol`) omits constructor invocations; explicit `init(...)` calls are merged by the adapter.
 - Official `LSPServer` cannot disable macro expansion for untrusted repositories (`CompilerCangjieProject.cpp:186`).
 - On macOS, SolidLSP may emit a harmless `Permission denied signaling process group ... with SIGTERM` warning during shutdown when the server process has already exited (upstream SolidLSP + macOS XNU zombie `killpg` behavior; no orphan process remains).
 - `solidlsp.language_server_registration` is the sole supported entry-point group (not unmerged Serena PR #1904's `serena.language_servers`).

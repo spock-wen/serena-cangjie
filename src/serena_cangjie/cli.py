@@ -289,6 +289,8 @@ def _format_text(report: dict[str, Any]) -> str:
 
 
 def _validate_project_arg(raw_project: str) -> Path:
+    if not raw_project.strip():
+        raise _ProjectPathError("--project path must not be empty.")
     candidate = Path(raw_project).expanduser()
     if not candidate.exists():
         raise _ProjectPathError(f"--project path does not exist: {candidate}")
