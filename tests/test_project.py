@@ -457,7 +457,15 @@ def test_augment_refs_and_rename_edit_verifies_definition_and_deduplicates(tmp_p
     fake_ls.repository_root_path = str(root)
     fake_ls.config.is_project_trusted = True
     fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
     fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    fake_doc_syms = MagicMock()
+    fake_doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [{"name": "Waypoint", "selectionRange": {"start": {"line": 2, "character": 13}}}],
+    )
+    fake_ls.request_document_symbols.return_value = fake_doc_syms
 
     target_def = [
         {
@@ -518,3 +526,414 @@ def test_augment_refs_and_rename_edit_verifies_definition_and_deduplicates(tmp_p
     assert backend.augment_rename_edit("src/model/wp.cj", 2, 13, "RoutePoint", {"documentChanges": None}) == {
         "documentChanges": None
     }
+
+
+def test_raw_strings_multiline_and_nested_comments_masking() -> None:
+    from serena_cangjie.project import (
+        find_explicit_import_symbol_spans,
+        parse_package_declaration,
+    )
+
+    pkg_src = 'let s = #"quote: " package fake.pkg "#\npackage real.pkg\n'
+    assert parse_package_declaration(pkg_src) == "real.pkg"
+
+    import_src = (
+        'package app\n'
+        'let a = #"\\\\"#\n'
+        'import demo.model.Waypoint\n'
+        'let b = ##"a "# "\n'
+        'import demo.model.Waypoint\n'
+        '"##\n'
+        "let c = '''\n"
+        'import demo.model.Waypoint\n'
+        "'''\n"
+        "let d = #'import demo.model.Waypoint'#\n"
+        '/* outer /* inner */ import demo.model.Waypoint */\n'
+        'import demo.model.\n'
+        '{ `Waypoint` }\n'
+    )
+    spans = find_explicit_import_symbol_spans(import_src, "demo.model", "Waypoint")
+    lines = import_src.splitlines()
+    assert [s[0] for s in spans] == [2, 12], f"Got spans={spans}"
+    for line_idx, start_u16, end_u16 in spans:
+        sliced = lines[line_idx].encode("utf-16-le")[start_u16 * 2 : end_u16 * 2].decode("utf-16-le")
+        assert sliced == "Waypoint"
+
+
+def test_overload_import_handling_preserves_shared_imports(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import path_to_file_uri
+
+    root = tmp_path.resolve()
+    for rel in ("src/lib", "src/single", "src/brace", "src/alias", "src/untouched"):
+        (root / rel).mkdir(parents=True)
+    (root / "src/lib/math.cj").write_text(
+        "package edge.lib\n\n"
+        "public func compute(x: Int64): Int64 { return x }\n"
+        "public func compute(s: String): Int64 { return s.size }\n",
+        encoding="utf-8",
+    )
+    (root / "src/single/a.cj").write_text(
+        "package edge.single\n\nimport edge.lib.compute\n\nfunc run(): Int64 { return compute(1) + compute(\"x\") }\n",
+        encoding="utf-8",
+    )
+    (root / "src/brace/b.cj").write_text(
+        "package edge.brace\n\nimport edge.lib.{compute, helper}\n\nfunc run(): Int64 { return compute(2) }\n",
+        encoding="utf-8",
+    )
+    (root / "src/alias/c.cj").write_text(
+        "package edge.alias\n\nimport edge.lib.compute as cmp\n\nfunc run(): Int64 { return cmp(3) }\n",
+        encoding="utf-8",
+    )
+    (root / "src/untouched/d.cj").write_text(
+        "package edge.untouched\n\nimport edge.lib.compute\n\nfunc run(): Int64 { return compute(\"only-str\") }\n",
+        encoding="utf-8",
+    )
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    fake_ls.request_definition.return_value = [
+        {
+            "relativePath": "src/lib/math.cj",
+            "range": {"start": {"line": 2, "character": 12}, "end": {"line": 2, "character": 19}},
+        }
+    ]
+    doc_syms = MagicMock()
+    doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [
+            {"name": "compute(Int64)", "selectionRange": {"start": {"line": 2, "character": 12}}},
+            {"name": "compute(String)", "selectionRange": {"start": {"line": 3, "character": 12}}},
+        ],
+    )
+    fake_ls.request_document_symbols.return_value = doc_syms
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
+
+    # References must NOT falsely attach shared import lines for overloaded symbols.
+    assert backend.augment_references("src/lib/math.cj", 2, 12, []) == []
+
+    # Rename affects single/brace/alias (NOT untouched); single & brace get safe additions, alias & untouched skipped.
+    edit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": path_to_file_uri(root / "src/single/a.cj"), "version": 1},
+                "edits": [{"range": {"start": {"line": 4, "character": 27}, "end": {"line": 4, "character": 34}}, "newText": "compute2"}],
+            },
+            {
+                "textDocument": {"uri": path_to_file_uri(root / "src/brace/b.cj"), "version": 1},
+                "edits": [{"range": {"start": {"line": 4, "character": 27}, "end": {"line": 4, "character": 34}}, "newText": "compute2"}],
+            },
+            {
+                "textDocument": {"uri": path_to_file_uri(root / "src/alias/c.cj"), "version": 1},
+                "edits": [{"range": {"start": {"line": 4, "character": 27}, "end": {"line": 4, "character": 30}}, "newText": "compute2"}],
+            },
+        ]
+    }
+    res = backend.augment_rename_edit("src/lib/math.cj", 2, 12, "compute2", edit)
+    by_suffix = {e["textDocument"]["uri"].split("/")[-1]: e["edits"] for e in res["documentChanges"]}
+    assert set(by_suffix.keys()) == {"a.cj", "b.cj", "c.cj"}
+    assert any(te["newText"] == "\nimport edge.lib.compute2" for te in by_suffix["a.cj"])
+    assert any(te["newText"] == ", compute2" for te in by_suffix["b.cj"])
+    assert len(by_suffix["c.cj"]) == 1  # alias import left untouched
+
+
+def test_import_sync_null_missing_keys_and_exception_safety(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+
+    root = tmp_path.resolve()
+    (root / "src").mkdir()
+    (root / "src/a.cj").write_text("package demo\npublic class Foo {}\n", encoding="utf-8")
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
+
+    existing_refs = [{"relativePath": "src/a.cj", "range": {"start": {"line": 1, "character": 13}}}]
+    existing_edit = {"documentChanges": [{"textDocument": {"uri": (root / "src/a.cj").as_uri()}, "edits": []}]}
+
+    for bad_def in (
+        [{"relativePath": None, "range": {"start": {"line": 1, "character": 13}}}],
+        [{"relativePath": "src/a.cj"}],
+        [{"relativePath": "src/a.cj", "range": {"start": {"line": True, "character": 13}}}],
+        None,
+    ):
+        fake_ls.request_definition.side_effect = None
+        fake_ls.request_definition.return_value = bad_def
+        assert backend.augment_references("src/a.cj", 1, 13, existing_refs) == existing_refs
+        assert backend.augment_rename_edit("src/a.cj", 1, 13, "Bar", existing_edit) == existing_edit
+
+    fake_ls.request_definition.side_effect = RuntimeError("-32603 internal error")
+    with caplog.at_level(logging.WARNING, logger="serena_cangjie.lspserver"):
+        assert backend.augment_references("src/a.cj", 1, 13, existing_refs) == existing_refs
+        assert backend.augment_rename_edit("src/a.cj", 1, 13, "Bar", existing_edit) == existing_edit
+    assert any("-32603" in r.message for r in caplog.records)
+
+
+def test_import_sync_gitignore_buffers_and_scope_pruning(tmp_path: Path) -> None:
+    import types
+    from unittest.mock import MagicMock, patch
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import path_to_file_uri
+
+    root = tmp_path.resolve()
+    for rel in ("src/model", "src/ignored", "src/cli"):
+        (root / rel).mkdir(parents=True)
+    (root / "src/model/wp.cj").write_text(
+        "package demo.model\n\n"
+        "public class Waypoint {\n"
+        "    public func memberFn(): Int64 { let localVar = 1; return localVar }\n"
+        "}\n"
+        "private func secret(): Int64 { return 0 }\n",
+        encoding="utf-8",
+    )
+    (root / "src/ignored/gen.cj").write_text(
+        "package demo.ignored\n\nimport demo.model.Waypoint\n",
+        encoding="utf-8",
+    )
+    # Disk file has NO import, but unsaved in-memory buffer DOES have import!
+    (root / "src/cli/unsaved.cj").write_text("package demo.cli\n", encoding="utf-8")
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.side_effect = lambda rel, **_kw: rel.replace("\\", "/").startswith("src/ignored")
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    fake_ls.open_file_buffers = {
+        path_to_file_uri(root / "src/cli/unsaved.cj"): types.SimpleNamespace(
+            contents="package demo.cli\n\nimport demo.model.Waypoint\n"
+        )
+    }
+    doc_syms = MagicMock()
+    doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [
+            {"name": "Waypoint", "selectionRange": {"start": {"line": 2, "character": 13}}},
+            {"name": "secret", "selectionRange": {"start": {"line": 5, "character": 13}}},
+        ],
+    )
+    fake_ls.request_document_symbols.return_value = doc_syms
+    target_def = [
+        {"relativePath": "src/model/wp.cj", "range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 21}}}
+    ]
+    fake_ls.request_definition.return_value = target_def
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
+
+    refs = backend.augment_references("src/model/wp.cj", 2, 13, [])
+    ref_rels = [r["relativePath"].replace(os.sep, "/") for r in refs]
+    assert ref_rels == ["src/cli/unsaved.cj"]  # ignored/gen.cj excluded, unsaved buffer included
+
+    # Private top-level decl and member/local decl must prune BEFORE os.walk.
+    fake_ls.request_definition.return_value = [
+        {"relativePath": "src/model/wp.cj", "range": {"start": {"line": 5, "character": 13}, "end": {"line": 5, "character": 19}}}
+    ]
+    with patch("serena_cangjie.lspserver.os.walk", side_effect=AssertionError("must not walk")):
+        assert backend.augment_references("src/model/wp.cj", 5, 13, []) == []
+
+    fake_ls.request_definition.return_value = [
+        {"relativePath": "src/model/wp.cj", "range": {"start": {"line": 3, "character": 16}, "end": {"line": 3, "character": 24}}}
+    ]
+    with patch("serena_cangjie.lspserver.os.walk", side_effect=AssertionError("must not walk")):
+        assert backend.augment_references("src/model/wp.cj", 3, 16, []) == []
+
+
+def test_windows_case_insensitive_dedup_and_changes_only_workspace_edit(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+
+    root = tmp_path.resolve()
+    (root / "src/model").mkdir(parents=True)
+    (root / "src/cli").mkdir(parents=True)
+    (root / "src/model/Wp.cj").write_text("package demo.model\npublic class Waypoint {}\n", encoding="utf-8")
+    (root / "src/cli/Runner.cj").write_text(
+        "package demo.cli\nimport demo.model.Waypoint\nlet x = Waypoint()\n",
+        encoding="utf-8",
+    )
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    # Simulate Windows LSPServer returning lowercased .cj URI!
+    lower_runner_uri = (root / "src/cli/runner.cj").as_uri()
+    fake_ls._resolve_file_uri.side_effect = lambda rel: (root / rel.lower()).as_uri()
+    doc_syms = MagicMock()
+    doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [{"name": "Waypoint", "selectionRange": {"start": {"line": 1, "character": 13}}}],
+    )
+    fake_ls.request_document_symbols.return_value = doc_syms
+    fake_ls.request_definition.return_value = [
+        {"relativePath": "src/model/wp.cj", "range": {"start": {"line": 1, "character": 13}, "end": {"line": 1, "character": 21}}}
+    ]
+
+    backend_win = OfficialLspServerBackend(fake_ls, resolved=MagicMock(), case_insensitive=True)
+    edit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": lower_runner_uri, "version": 1},
+                "edits": [{"range": {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 16}}, "newText": "RoutePoint"}],
+            }
+        ]
+    }
+    res = backend_win.augment_rename_edit("src/model/Wp.cj", 1, 13, "RoutePoint", edit)
+    assert len(res["documentChanges"]) == 1
+    assert len(res["documentChanges"][0]["edits"]) == 2
+    assert res["documentChanges"][0]["edits"][0]["range"]["start"] == {"line": 1, "character": 18}
+
+    # Also verify changes-only WorkspaceEdit support.
+    changes_edit = {
+        "changes": {
+            lower_runner_uri: [
+                {"range": {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 16}}, "newText": "RoutePoint"}
+            ]
+        }
+    }
+    res_changes = backend_win.augment_rename_edit("src/model/Wp.cj", 1, 13, "RoutePoint", changes_edit)
+    assert list(res_changes["changes"].keys()) == [lower_runner_uri]
+    assert len(res_changes["changes"][lower_runner_uri]) == 2
+
+
+def test_cross_target_exclusion_windows_cfg_org_and_extended_unc_uris(tmp_path: Path) -> None:
+    from serena_cangjie.project import (
+        _extract_cfg_options,
+        _host_target_matches,
+        build_project_init_options,
+        find_explicit_import_symbol_spans,
+        parse_package_declaration,
+        path_to_file_uri,
+        rel_path_from_uri,
+    )
+
+    # P2-1: cross-compile targets must never match desktop host.
+    for cross in (
+        "x86_64-linux-ohos",
+        "aarch64-linux-android",
+        "aarch64-apple-ios",
+        "aarch64-apple-ios-simulator",
+        "arm64-apple-tvos",
+        "arm64-apple-watchos",
+        "wasm32-unknown-wasi",
+        "x86_64-unknown-baremetal",
+        "aarch64-unknown-harmony",
+    ):
+        assert not _host_target_matches(cross, "Linux", "x86_64"), cross
+        assert not _host_target_matches(cross, "Darwin", "arm64"), cross
+        assert not _host_target_matches(cross, "Windows", "AMD64"), cross
+    assert _host_target_matches("x86_64-unknown-linux-gnu", "Linux", "x86_64")
+    assert _host_target_matches("aarch64-apple-darwin", "Darwin", "arm64")
+    assert _host_target_matches("x86_64-w64-mingw32", "Windows", "AMD64")
+
+    # P2-2: Windows backslash compile-option must not swallow --cfg flags.
+    assert _extract_cfg_options(r'-L C:\sdk\ --cfg foo=bar --cfg="mode=fast run"') == {
+        "foo": "bar",
+        "mode": "fast run",
+    }
+
+    # P2-2: organization prefix + host target cfg + workspace member moduleConditionCompileOption.
+    ws = tmp_path / "org_ws"
+    m1 = ws / "m1"
+    m2 = ws / "m2"
+    (m1 / "src").mkdir(parents=True)
+    (m2 / "src").mkdir(parents=True)
+    (ws / "cjpm.toml").write_text(
+        '[workspace]\nmembers = ["m1", "m2"]\ncompile-option = "--cfg ws_flag=1"\n',
+        encoding="utf-8",
+    )
+    (m1 / "cjpm.toml").write_text(
+        '[package]\norganization = "myorg"\nname = "core"\ncompile-option = "--cfg m1_flag=on"\n'
+        '[target.aarch64-apple-darwin]\ncompile-option = "--cfg host_only=yes"\n'
+        '[target.aarch64-linux-ohos]\ncompile-option = "--cfg bad_cross=yes"\n',
+        encoding="utf-8",
+    )
+    (m2 / "cjpm.toml").write_text(
+        '[package]\nname = "app"\n[dependencies]\ncore = {}\n',
+        encoding="utf-8",
+    )
+    opts = build_project_init_options(ws, system="Darwin", machine="arm64")
+    mm = opts["multiModuleOption"]
+    assert mm[path_to_file_uri(m1, system="Darwin")]["name"] == "myorg::core"
+    assert mm[path_to_file_uri(m2, system="Darwin")]["requires"] == {
+        "myorg::core": {"path": path_to_file_uri(m1, system="Darwin")}
+    }
+    assert opts["conditionCompileOption"] == {"ws_flag": "1"}
+    assert opts["moduleConditionCompileOption"] == {
+        "myorg::core": {"m1_flag": "on", "host_only": "yes"}
+    }
+    assert parse_package_declaration("package myorg::core.sub\n") == "myorg::core.sub"
+    assert find_explicit_import_symbol_spans(
+        "import myorg::core.sub.Item\n", "myorg::core.sub", "Item"
+    ) == [(0, 23, 27)]
+
+    # P2-3: Windows extended-length paths & UNC URIs.
+    assert path_to_file_uri(r"\\?\C:\Users\dev\app", system="Windows") == "file:///c%3A/Users/dev/app"
+    assert path_to_file_uri(r"\\?\UNC\server\share\repo dir", system="Windows") == "file://server/share/repo%20dir"
+    assert (
+        rel_path_from_uri(
+            r"\\server\share\repo",
+            "file://server/share/repo/src/main.cj",
+            system="Windows",
+        )
+        == "src/main.cj"
+    )
+    assert (
+        rel_path_from_uri(
+            r"\\?\C:\Work\Repo",
+            "file:///c%3A/work/repo/src/Cli.cj",
+            system="Windows",
+        )
+        == "src/Cli.cj"
+    )
+
+
+def test_lspserver_on_progress_ignores_unhashable_token() -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+
+    notifications: dict[str, object] = {}
+
+    class FakeServer:
+        _request_timeout = 0.2
+        send = MagicMock()
+        notify = MagicMock()
+
+        def on_request(self, _method: str, _fn):
+            pass
+
+        def on_notification(self, method: str, fn):
+            notifications[method] = fn
+
+        def start(self):
+            pass
+
+    fake_ls = MagicMock()
+    fake_ls.server = FakeServer()
+    fake_ls.server.send.initialize.return_value = {"capabilities": {}}
+    fake_ls._create_initialize_params.return_value = {}
+    fake_ls.config.is_project_trusted = True
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock(executable="/fake/LSPServer"))
+    backend.start_server()
+    on_progress = notifications["$/progress"]
+    # Must not raise TypeError on unhashable tokens.
+    on_progress({"token": ["unhashable"], "value": {"kind": "begin"}})
+    on_progress({"token": {"k": "v"}, "value": {"kind": "end"}})

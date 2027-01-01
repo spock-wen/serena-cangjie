@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -641,8 +642,10 @@ main(): Int64 {
 
     # Verify project compiles cleanly with cjpm build before running LSP assertions.
     cjpm_env = build_lspserver_env(resolved.sdk_root, os.environ)
+    cjpm_bin = shutil.which("cjpm", path=cjpm_env.get("PATH"))
+    assert cjpm_bin is not None, f"cjpm not found in PATH={cjpm_env.get('PATH')!r}"
     build_before = subprocess.run(
-        ["cjpm", "build"],
+        [cjpm_bin, "build"],
         cwd=proj,
         env=cjpm_env,
         capture_output=True,
@@ -710,7 +713,11 @@ main(): Int64 {
         edited_files: dict[str, int] = {}
         for doc_change in edit["documentChanges"]:
             uri = doc_change["textDocument"]["uri"]
-            rel_match = next((rel for rel in source_files if uri.endswith("/" + rel)), None)
+            uri_cmp = uri.lower() if os.name == "nt" else uri
+            rel_match = next(
+                (rel for rel in source_files if uri_cmp.endswith("/" + (rel.lower() if os.name == "nt" else rel))),
+                None,
+            )
             assert rel_match is not None, f"Unexpected URI in rename edit: {uri}"
             edited_files[rel_match] = edited_files.get(rel_match, 0) + len(doc_change["edits"])
         assert set(edited_files.keys()) == set(source_files.keys()), f"Rename missed files: {edited_files}"
@@ -748,7 +755,7 @@ main(): Int64 {
         )
 
     build_after = subprocess.run(
-        ["cjpm", "build"],
+        [cjpm_bin, "build"],
         cwd=proj,
         env=cjpm_env,
         capture_output=True,
@@ -758,3 +765,144 @@ main(): Int64 {
     assert build_after.returncode == 0, (
         f"cjpm build failed after rename:\nstdout={build_after.stdout}\nstderr={build_after.stderr}"
     )
+
+
+@pytest.mark.integration
+def test_real_lspserver_overload_rename_preserves_shared_import(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from serena.code_editor import LanguageServerCodeEditor
+    from serena.config.serena_config import ProjectConfig, SerenaConfig
+    from serena.project import Project
+    from serena.symbol import LanguageServerSymbolRetriever
+
+    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolved = resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    assert resolved.sdk_root is not None
+
+    proj = (tmp_path / "overload_edge").resolve()
+    for rel in ("src", "src/lib", "src/app", "src/extra"):
+        (proj / rel).mkdir(parents=True)
+
+    (proj / "cjpm.toml").write_text(
+        """[package]
+  cjc-version = "1.2.1"
+  name = "edge"
+  output-type = "executable"
+  src-dir = "src"
+  version = "0.1.0"
+""",
+        encoding="utf-8",
+    )
+    (proj / "src" / "lib" / "math.cj").write_text(
+        """package edge.lib
+
+public func compute(x: Int64): Int64 {
+    return x + 1
+}
+
+public func compute(s: String): Int64 {
+    return s.size
+}
+
+public func label(): String {
+    return "ok"
+}
+""",
+        encoding="utf-8",
+    )
+    app_file = proj / "src" / "app" / "caller.cj"
+    app_file.write_text(
+        """package edge.app
+
+import edge.lib.compute
+
+public func runApp(): Int64 {
+    let raw = #"import edge.lib.compute"#
+    println(raw)
+    return compute(7) + compute("ab")
+}
+""",
+        encoding="utf-8",
+    )
+    extra_file = proj / "src" / "extra" / "brace.cj"
+    extra_file.write_text(
+        """package edge.extra
+
+import edge.lib.{compute, label}
+
+public func runExtra(): Int64 {
+    println(label())
+    return compute(3) + compute("hi")
+}
+""",
+        encoding="utf-8",
+    )
+    (proj / "src" / "main.cj").write_text(
+        """package edge
+
+import edge.app.runApp
+import edge.extra.runExtra
+
+main(): Int64 {
+    println(runApp() + runExtra())
+    return 0
+}
+""",
+        encoding="utf-8",
+    )
+
+    cjpm_env = build_lspserver_env(resolved.sdk_root, os.environ)
+    cjpm_bin = shutil.which("cjpm", path=cjpm_env.get("PATH"))
+    assert cjpm_bin is not None, f"cjpm not found in PATH={cjpm_env.get('PATH')!r}"
+    b1 = subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b1.returncode == 0, f"cjpm build failed before rename:\nstdout={b1.stdout}\nstderr={b1.stderr}"
+
+    before_pids = _list_lspserver_pids()
+    serena_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    proj_cfg = ProjectConfig.autogenerate(proj, serena_cfg, save_to_disk=False, interactive=False)
+    project = Project(project_root=str(proj), project_config=proj_cfg, serena_config=serena_cfg)
+    project.create_language_server_manager()
+    try:
+        ls = project.get_language_server_manager_or_raise().get_language_server("src/lib/math.cj")
+        # Shared `import edge.lib.compute` must not be misattributed as an exclusive reference of compute(Int64).
+        refs = ls.request_references("src/lib/math.cj", 2, 12)
+        ref_lines = {(r["relativePath"].replace(os.sep, "/"), r["range"]["start"]["line"]) for r in refs}
+        assert ("src/app/caller.cj", 2) not in ref_lines
+        assert ("src/extra/brace.cj", 2) not in ref_lines
+        assert ("src/app/caller.cj", 7) in ref_lines
+        assert ("src/extra/brace.cj", 6) in ref_lines
+
+        # Rename compute(Int64) -> compute2 while preserving compute(String) and shared imports.
+        edit = ls.request_rename_symbol_edit("src/lib/math.cj", 2, 12, "compute2")
+        assert edit is not None and edit.get("documentChanges")
+        editor = LanguageServerCodeEditor(LanguageServerSymbolRetriever(project))
+        applied = editor._apply_workspace_edit(edit)
+        assert applied >= 3
+    finally:
+        project.shutdown()
+
+    leaked = _list_lspserver_pids() - before_pids
+    assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
+
+    app_text = app_file.read_text(encoding="utf-8")
+    assert "import edge.lib.compute\n" in app_text
+    assert "import edge.lib.compute2" in app_text
+    assert '#"import edge.lib.compute"#' in app_text
+    assert "compute2(7)" in app_text
+    assert 'compute("ab")' in app_text
+
+    extra_text = extra_file.read_text(encoding="utf-8")
+    assert "import edge.lib.{compute, compute2, label}" in extra_text
+    assert "compute2(3)" in extra_text
+    assert 'compute("hi")' in extra_text
+
+    b2 = subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b2.returncode == 0, f"cjpm build failed after overload rename:\nstdout={b2.stdout}\nstderr={b2.stderr}"

@@ -20,9 +20,12 @@ from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 
 from .detect import MACRO_SECURITY_WARNING, ResolvedBackend, build_lspserver_env
 from .project import (
+    _mask_comments_and_strings,
     build_project_init_options,
-    find_explicit_import_symbol_spans,
+    count_top_level_declarations,
+    find_explicit_import_edit_descriptors,
     parse_package_declaration,
+    rel_path_from_uri,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +43,7 @@ _INIT_OPTION_KEYS = (
     "multiModuleOption",
     "targetLib",
     "conditionCompileOption",
+    "moduleConditionCompileOption",
 )
 
 
@@ -131,41 +135,93 @@ def _resolve_progress_timeout(request_timeout: float | None) -> float:
     return min(float(request_timeout), _DEFAULT_PROGRESS_IDLE_TIMEOUT)
 
 
+def _u16_col_to_char_idx(line_str: str, u16_col: int) -> int:
+    u16_seen = 0
+    for idx, ch in enumerate(line_str):
+        if u16_seen >= u16_col:
+            return idx
+        u16_seen += len(ch.encode("utf-16-le")) // 2
+    return len(line_str)
+
+
 def _extract_identifier_at_u16(text: str, line: int, u16_col: int) -> str | None:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if line < 0 or line >= len(lines):
         return None
     line_str = lines[line]
-    # Map UTF-16 code unit column back to Python character index.
-    u16_seen = 0
-    char_idx = len(line_str)
-    for idx, ch in enumerate(line_str):
-        if u16_seen >= u16_col:
-            char_idx = idx
-            break
-        u16_seen += len(ch.encode("utf-16-le")) // 2
+    char_idx = _u16_col_to_char_idx(line_str, u16_col)
     if char_idx >= len(line_str):
         return None
-    for match in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", line_str):
+    for match in re.finditer(r"`?[A-Za-z_][A-Za-z0-9_]*`?", line_str):
         if match.start() <= char_idx < match.end():
-            return match.group(0)
+            return match.group(0).strip("`")
     return None
 
 
-def _rel_path_from_uri(root_path: str, uri: str) -> str | None:
-    from urllib.parse import unquote, urlparse
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
-    parsed = urlparse(uri)
-    if parsed.scheme != "file":
+
+def _norm_rel_key(rel: str, *, case_insensitive: bool) -> str:
+    norm = rel.replace("\\", "/")
+    return norm.lower() if case_insensitive else norm
+
+
+def _parse_location_key(loc: Any, *, case_insensitive: bool) -> tuple[str, int, int, str] | None:
+    """Validate an LSP Location dict and return ``(norm_rel_key, line, character, raw_posix_rel)``."""
+    if not isinstance(loc, dict):
         return None
-    raw = unquote(parsed.path)
-    if os.name == "nt" and len(raw) >= 3 and raw[0] == "/" and raw[2] == ":":
-        raw = raw[1:]
+    raw_rel = loc.get("relativePath")
+    if not isinstance(raw_rel, str) or not raw_rel:
+        return None
+    rng = loc.get("range")
+    if not isinstance(rng, dict):
+        return None
+    start = rng.get("start")
+    if not isinstance(start, dict):
+        return None
+    line = start.get("line")
+    col = start.get("character")
+    if not _is_int(line) or not _is_int(col):
+        return None
+    posix_rel = raw_rel.replace("\\", "/")
+    return _norm_rel_key(posix_rel, case_insensitive=case_insensitive), line, col, posix_rel
+
+
+def _is_line_private_decl(text: str, line: int, u16_col: int) -> bool:
+    masked = _mask_comments_and_strings(text.replace("\r\n", "\n").replace("\r", "\n"))
+    lines = masked.split("\n")
+    if line < 0 or line >= len(lines):
+        return False
+    orig_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    char_idx = _u16_col_to_char_idx(orig_lines[line], u16_col)
+    prefix = lines[line][:char_idx]
+    return bool(re.search(r"\bprivate\b", prefix))
+
+
+def _is_top_level_root_symbol(doc_symbols: Any, def_line: int, def_col: int) -> bool | None:
+    """Return True/False when root symbols are available, or None if unavailable."""
+    if doc_symbols is None or not hasattr(doc_symbols, "get_all_symbols_and_roots"):
+        return None
     try:
-        rel = Path(raw).resolve(strict=False).relative_to(Path(root_path).resolve(strict=False))
-    except ValueError:
+        _all_syms, root_syms = doc_symbols.get_all_symbols_and_roots()
+    except Exception:
         return None
-    return rel.as_posix()
+    if not isinstance(root_syms, list) or not root_syms:
+        return None
+    for sym in root_syms:
+        if not isinstance(sym, dict):
+            continue
+        rng = sym.get("selectionRange") or sym.get("range")
+        if not isinstance(rng, dict):
+            continue
+        start = rng.get("start")
+        if not isinstance(start, dict):
+            continue
+        if _is_int(start.get("line")) and _is_int(start.get("character")):
+            if start["line"] == def_line and start["character"] == def_col:
+                return True
+    return False
 
 
 class OfficialLspServerBackend:
@@ -175,9 +231,16 @@ class OfficialLspServerBackend:
     language_id = "Cangjie"
     supports_pull_diagnostics = False
 
-    def __init__(self, ls: SolidLanguageServer, resolved: ResolvedBackend) -> None:
+    def __init__(
+        self,
+        ls: SolidLanguageServer,
+        resolved: ResolvedBackend,
+        *,
+        case_insensitive: bool | None = None,
+    ) -> None:
         self._ls = ls
         self._resolved = resolved
+        self._case_insensitive = (platform.system() == "Windows") if case_insensitive is None else case_insensitive
         self._progress_lock = threading.Lock()
         self._active_tokens: set[str | int] = set()
         self._first_progress_seen = threading.Event()
@@ -281,6 +344,11 @@ class OfficialLspServerBackend:
             value = params.get("value")
             if token is None or not isinstance(value, dict):
                 return
+            try:
+                hash(token)
+            except TypeError:
+                log.debug("Ignoring $/progress notification with unhashable token: %r", token)
+                return
             kind = value.get("kind")
             with self._progress_lock:
                 if kind == "begin":
@@ -316,76 +384,178 @@ class OfficialLspServerBackend:
                     wait_timeout,
                 )
 
-    def _find_verified_import_edits(
+    def _get_open_buffer_map(self) -> dict[str, tuple[str, str]]:
+        """Return ``{norm_rel_key: (posix_rel, contents)}`` for in-memory SolidLSP buffers."""
+        buffers = getattr(self._ls, "open_file_buffers", None)
+        if not isinstance(buffers, Mapping):
+            return {}
+        root = self._ls.repository_root_path
+        out: dict[str, tuple[str, str]] = {}
+        for uri, fb in buffers.items():
+            if not isinstance(uri, str):
+                continue
+            contents = getattr(fb, "contents", None)
+            if not isinstance(contents, str):
+                continue
+            rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive)
+            if rel is not None and rel:
+                out[_norm_rel_key(rel, case_insensitive=self._case_insensitive)] = (rel, contents)
+        return out
+
+    def _read_project_text(
+        self,
+        rel_path: str,
+        open_map: Mapping[str, tuple[str, str]],
+    ) -> str | None:
+        key = _norm_rel_key(rel_path, case_insensitive=self._case_insensitive)
+        if key in open_map:
+            return open_map[key][1]
+        root = Path(self._ls.repository_root_path)
+        try:
+            return (root / rel_path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def _safe_is_ignored_path(self, rel_path: str, *, ignore_unsupported_files: bool = True) -> bool:
+        fn = getattr(self._ls, "is_ignored_path", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(rel_path, ignore_unsupported_files=ignore_unsupported_files))
+        except Exception as exc:
+            log.warning("is_ignored_path failed for %s: %s", rel_path, exc)
+            return False
+
+    def _safe_request_definition(self, rel_path: str, line: int, column: int) -> list[Any]:
+        try:
+            defs = self._ls.request_definition(rel_path, line, column)
+        except Exception as exc:
+            log.warning("request_definition failed for %s:%d:%d during import sync: %s", rel_path, line, column, exc)
+            return []
+        return defs if isinstance(defs, list) else []
+
+    def _resolve_import_target_info(
         self,
         relative_file_path: str,
         line: int,
         column: int,
-    ) -> list[tuple[str, int, int, int]]:
-        """Locate explicit ``import pkg.Symbol`` spans omitted by official LSPServer.
-
-        Official LSPServer's SymbolCollector records imports as ``RefKind::IMPORT``,
-        while FindReferencesImpl and RenameImpl query only ``RefKind::REFERENCE``
-        (SymbolCollector.cpp:1607, FindReferencesImpl.cpp:137, RenameImpl.cpp:176).
-        Every candidate span is verified via ``textDocument/definition`` against the
-        target declaration so unrelated symbols are never matched.
-        """
-        root = Path(self._ls.repository_root_path)
-        src_file = root / relative_file_path
-        try:
-            src_text = src_file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return []
+        open_map: Mapping[str, tuple[str, str]],
+    ) -> dict[str, Any] | None:
+        """Resolve symbol identity, scope eligibility, package name, and overload count."""
+        src_text = self._read_project_text(relative_file_path, open_map)
+        if src_text is None:
+            return None
         old_name = _extract_identifier_at_u16(src_text, line, column)
         if not old_name:
-            return []
+            return None
 
-        defs = self._ls.request_definition(relative_file_path, line, column)
-        if not defs:
-            return []
-        def_loc = defs[0]
-        def_rel = def_loc["relativePath"].replace(os.sep, "/")
-        def_start = def_loc["range"]["start"]
-        def_key = (def_rel, def_start["line"], def_start["character"])
+        defs = self._safe_request_definition(relative_file_path, line, column)
+        parsed_def = _parse_location_key(defs[0], case_insensitive=self._case_insensitive) if defs else None
+        if parsed_def is None:
+            return None
+        def_norm_rel, def_line, def_col, def_rel = parsed_def
 
-        try:
-            def_text = (root / def_rel).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return []
+        def_text = self._read_project_text(def_rel, open_map)
+        if def_text is None:
+            return None
         target_pkg = parse_package_declaration(def_text)
         if not target_pkg:
-            return []
+            return None
 
-        verified: list[tuple[str, int, int, int]] = []
+        # Early scope pruning: skip local vars, parameters, members, and private top-level declarations.
+        if _is_line_private_decl(def_text, def_line, def_col):
+            return None
+        try:
+            doc_symbols = self._ls.request_document_symbols(def_rel)
+        except Exception as exc:
+            log.warning("request_document_symbols failed for %s during import sync: %s", def_rel, exc)
+            return None
+        is_root = _is_top_level_root_symbol(doc_symbols, def_line, def_col)
+        if is_root is False:
+            return None
+        if is_root is None and count_top_level_declarations(def_text, old_name) == 0:
+            return None
+
+        return {
+            "old_name": old_name,
+            "target_pkg": target_pkg,
+            "def_key": (def_norm_rel, def_line, def_col),
+        }
+
+    def _scan_project_files(
+        self,
+        target_pkg: str,
+        old_name: str,
+        open_map: Mapping[str, tuple[str, str]],
+    ) -> tuple[int, list[tuple[str, str, str, list[dict[str, Any]]]]]:
+        """Single repo walk counting package-level overloads and collecting explicit import candidates.
+
+        Returns ``(top_level_decl_count, [(norm_rel, posix_rel, text, descriptors), ...])``.
+        """
+        root = Path(self._ls.repository_root_path)
+        decl_count = 0
+        candidates: list[tuple[str, str, str, list[dict[str, Any]]]] = []
+        seen_files: set[str] = set()
+
+        def _visit(cand_rel: str) -> None:
+            norm_rel = _norm_rel_key(cand_rel, case_insensitive=self._case_insensitive)
+            if norm_rel in seen_files:
+                return
+            if self._safe_is_ignored_path(cand_rel):
+                return
+            seen_files.add(norm_rel)
+            cand_text = self._read_project_text(cand_rel, open_map)
+            if cand_text is None:
+                return
+            # Cheap literal prefilter before lexical masking.
+            if old_name not in cand_text:
+                return
+            if parse_package_declaration(cand_text) == target_pkg:
+                decl_count_delta = count_top_level_declarations(cand_text, old_name)
+                nonlocal decl_count
+                decl_count += decl_count_delta
+            if "import" in cand_text:
+                descs = find_explicit_import_edit_descriptors(cand_text, target_pkg, old_name)
+                if descs:
+                    candidates.append((norm_rel, cand_rel, cand_text, descs))
+
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                d for d in sorted(dirnames) if not d.startswith(".") and not self._ls.is_ignored_dirname(d)
-            ]
+            rel_dir_path = Path(dirpath).relative_to(root)
+            kept_dirs: list[str] = []
+            for d in sorted(dirnames):
+                if d.startswith(".") or self._ls.is_ignored_dirname(d):
+                    continue
+                sub_rel = (rel_dir_path / d).as_posix() if str(rel_dir_path) != "." else d
+                if self._safe_is_ignored_path(sub_rel, ignore_unsupported_files=False):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
             for filename in sorted(filenames):
                 if not filename.endswith(".cj"):
                     continue
-                cand_abs = Path(dirpath) / filename
-                try:
-                    cand_text = cand_abs.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    continue
-                spans = find_explicit_import_symbol_spans(cand_text, target_pkg, old_name)
-                if not spans:
-                    continue
-                cand_rel = cand_abs.relative_to(root).as_posix()
-                for imp_line, imp_start, imp_end in spans:
-                    imp_defs = self._ls.request_definition(cand_rel, imp_line, imp_start)
-                    if any(
-                        (
-                            d["relativePath"].replace(os.sep, "/"),
-                            d["range"]["start"]["line"],
-                            d["range"]["start"]["character"],
-                        )
-                        == def_key
-                        for d in imp_defs
-                    ):
-                        verified.append((cand_rel, imp_line, imp_start, imp_end))
-        return verified
+                cand_rel = (rel_dir_path / filename).as_posix() if str(rel_dir_path) != "." else filename
+                _visit(cand_rel)
+
+        # Include any unsaved in-memory .cj buffers not present on disk.
+        for _norm_rel, (buf_rel, _contents) in open_map.items():
+            if buf_rel.endswith(".cj"):
+                _visit(buf_rel)
+
+        return decl_count, candidates
+
+    def _verify_descriptor_matches_def(
+        self,
+        cand_rel: str,
+        desc: Mapping[str, Any],
+        def_key: tuple[str, int, int],
+    ) -> bool:
+        imp_defs = self._safe_request_definition(cand_rel, desc["line"], desc["start"])
+        for loc in imp_defs:
+            parsed = _parse_location_key(loc, case_insensitive=self._case_insensitive)
+            if parsed is not None and parsed[:3] == def_key:
+                return True
+        return False
 
     def augment_references(
         self,
@@ -394,38 +564,90 @@ class OfficialLspServerBackend:
         column: int,
         refs: list[Any],
     ) -> list[Any]:
-        """Append definition-verified explicit import locations missing from LSPServer refs."""
-        extra = self._find_verified_import_edits(relative_file_path, line, column)
-        if not extra:
+        """Append definition-verified explicit import locations missing from LSPServer refs.
+
+        When the target package contains overloaded top-level declarations with the same name,
+        shared ``import pkg.name`` statements are intentionally omitted so references for one
+        overload are not polluted by imports shared with other overloads.
+        """
+        open_map = self._get_open_buffer_map()
+        info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
+        if info is None:
             return refs
-        seen = {
-            (
-                r["relativePath"].replace(os.sep, "/"),
-                r["range"]["start"]["line"],
-                r["range"]["start"]["character"],
-            )
-            for r in refs
-            if isinstance(r, dict) and r.get("relativePath") and r.get("range")
-        }
+
+        decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
+        if decl_count > 1 or not candidates:
+            return refs
+
+        seen: set[tuple[str, int, int]] = set()
+        for r in refs:
+            parsed = _parse_location_key(r, case_insensitive=self._case_insensitive)
+            if parsed is not None:
+                seen.add(parsed[:3])
+
         result = list(refs)
-        for cand_rel, imp_line, imp_start, imp_end in extra:
-            key = (cand_rel, imp_line, imp_start)
-            if key in seen:
-                continue
-            seen.add(key)
-            abs_path = os.path.join(self._ls.repository_root_path, *cand_rel.split("/"))
-            result.append(
-                {
-                    "uri": self._ls._resolve_file_uri(cand_rel),
-                    "range": {
-                        "start": {"line": imp_line, "character": imp_start},
-                        "end": {"line": imp_line, "character": imp_end},
-                    },
-                    "absolutePath": abs_path,
-                    "relativePath": os.path.join(*cand_rel.split("/")),
-                }
-            )
+        for norm_rel, cand_rel, _cand_text, descs in candidates:
+            for desc in descs:
+                key = (norm_rel, desc["line"], desc["start"])
+                if key in seen:
+                    continue
+                if not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
+                    continue
+                seen.add(key)
+                abs_path = os.path.join(self._ls.repository_root_path, *cand_rel.split("/"))
+                result.append(
+                    {
+                        "uri": self._ls._resolve_file_uri(cand_rel),
+                        "range": {
+                            "start": {"line": desc["line"], "character": desc["start"]},
+                            "end": {"line": desc["line"], "character": desc["end"]},
+                        },
+                        "absolutePath": abs_path,
+                        "relativePath": os.path.join(*cand_rel.split("/")),
+                    }
+                )
         return result
+
+    def _build_import_text_edit(
+        self,
+        *,
+        is_overloaded: bool,
+        target_pkg: str,
+        new_name: str,
+        cand_text: str,
+        desc: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        if is_overloaded:
+            if desc["has_alias"]:
+                return None
+            if find_explicit_import_edit_descriptors(cand_text, target_pkg, new_name):
+                return None
+            if desc["kind"] == "single":
+                eol = "\r\n" if "\r\n" in cand_text else "\n"
+                col = desc["line_end_col"]
+                return {
+                    "range": {
+                        "start": {"line": desc["line"], "character": col},
+                        "end": {"line": desc["line"], "character": col},
+                    },
+                    "newText": f"{eol}{desc['modifier']}import {target_pkg}.{new_name}",
+                }
+            col = desc["token_end"]
+            return {
+                "range": {
+                    "start": {"line": desc["line"], "character": col},
+                    "end": {"line": desc["line"], "character": col},
+                },
+                "newText": f", {desc['insert_prefix']}{new_name}",
+            }
+
+        return {
+            "range": {
+                "start": {"line": desc["line"], "character": desc["start"]},
+                "end": {"line": desc["line"], "character": desc["end"]},
+            },
+            "newText": new_name,
+        }
 
     def augment_rename_edit(
         self,
@@ -435,68 +657,146 @@ class OfficialLspServerBackend:
         new_name: str,
         edit: Any,
     ) -> Any:
-        """Append definition-verified explicit import edits missing from LSPServer rename."""
+        """Append explicit import edits missing from LSPServer rename (supports documentChanges & changes).
+
+        For uniquely declared symbols, verified explicit imports are renamed in place.
+        For overloaded top-level declarations, shared ``import`` statements are preserved
+        and the new symbol import is safely added only in files affected by the rename
+        (alias imports are left untouched).
+        """
         if not isinstance(edit, dict):
             return edit
+
         doc_changes = edit.get("documentChanges")
-        if not isinstance(doc_changes, list) or not doc_changes:
+        changes_map = edit.get("changes")
+        use_doc_changes = isinstance(doc_changes, list) and bool(doc_changes)
+        use_changes = (not use_doc_changes) and isinstance(changes_map, dict) and bool(changes_map)
+        if not use_doc_changes and not use_changes:
             return edit
 
-        extra = self._find_verified_import_edits(relative_file_path, line, column)
-        if not extra:
+        open_map = self._get_open_buffer_map()
+        info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
+        if info is None:
             return edit
 
-        by_rel: dict[str, dict[str, Any]] = {}
-        seen_ranges: set[tuple[str, int, int, int]] = set()
-        for entry in doc_changes:
-            if not isinstance(entry, dict):
-                continue
-            td = entry.get("textDocument")
-            uri = td.get("uri") if isinstance(td, dict) else None
-            rel = _rel_path_from_uri(self._ls.repository_root_path, uri) if isinstance(uri, str) else None
-            if rel is None:
-                continue
-            by_rel[rel] = entry
-            for te in entry.get("edits", []):
-                rng = te.get("range", {}) if isinstance(te, dict) else {}
-                st, en = rng.get("start", {}), rng.get("end", {})
-                if "line" in st and "character" in st and "character" in en:
-                    seen_ranges.add((rel, st["line"], st["character"], en["character"]))
+        decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
+        if not candidates:
+            return edit
+        is_overloaded = decl_count > 1
 
-        for cand_rel, imp_line, imp_start, imp_end in extra:
-            rng_key = (cand_rel, imp_line, imp_start, imp_end)
-            if rng_key in seen_ranges:
-                continue
-            seen_ranges.add(rng_key)
-            text_edit = {
-                "range": {
-                    "start": {"line": imp_line, "character": imp_start},
-                    "end": {"line": imp_line, "character": imp_end},
-                },
-                "newText": new_name,
-            }
-            if cand_rel in by_rel:
-                by_rel[cand_rel].setdefault("edits", []).append(text_edit)
-            else:
-                new_entry = {
-                    "textDocument": {
-                        "uri": self._ls._resolve_file_uri(cand_rel),
-                        "version": None,
-                    },
-                    "edits": [text_edit],
-                }
-                doc_changes.append(new_entry)
-                by_rel[cand_rel] = new_entry
+        root = self._ls.repository_root_path
+        by_norm_rel: dict[str, Any] = {}
+        seen_ranges: set[tuple[str, int, int, int, str]] = set()
 
-        for entry in by_rel.values():
-            edits = entry.get("edits")
-            if isinstance(edits, list):
-                edits.sort(
-                    key=lambda te: (
-                        te.get("range", {}).get("start", {}).get("line", 0),
-                        te.get("range", {}).get("start", {}).get("character", 0),
+        def _record_edits(norm_rel: str, edits_list: Any) -> None:
+            if not isinstance(edits_list, list):
+                return
+            for te in edits_list:
+                if not isinstance(te, dict):
+                    continue
+                rng = te.get("range")
+                if not isinstance(rng, dict):
+                    continue
+                st, en = rng.get("start"), rng.get("end")
+                if (
+                    isinstance(st, dict)
+                    and isinstance(en, dict)
+                    and _is_int(st.get("line"))
+                    and _is_int(st.get("character"))
+                    and _is_int(en.get("character"))
+                ):
+                    seen_ranges.add(
+                        (norm_rel, st["line"], st["character"], en["character"], str(te.get("newText", "")))
                     )
+
+        if use_doc_changes:
+            for entry in doc_changes:
+                if not isinstance(entry, dict):
+                    continue
+                td = entry.get("textDocument")
+                uri = td.get("uri") if isinstance(td, dict) else None
+                rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive) if isinstance(uri, str) else None
+                if rel is None:
+                    continue
+                norm_rel = _norm_rel_key(rel, case_insensitive=self._case_insensitive)
+                by_norm_rel[norm_rel] = entry
+                _record_edits(norm_rel, entry.get("edits"))
+        else:
+            for uri, edits_list in changes_map.items():
+                if not isinstance(uri, str):
+                    continue
+                rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive)
+                if rel is None:
+                    continue
+                norm_rel = _norm_rel_key(rel, case_insensitive=self._case_insensitive)
+                by_norm_rel[norm_rel] = uri
+                _record_edits(norm_rel, edits_list)
+
+        affected_rels = set(by_norm_rel.keys())
+        for norm_rel, cand_rel, cand_text, descs in candidates:
+            if is_overloaded and norm_rel not in affected_rels:
+                continue
+            added_new_import_in_file = False
+            for desc in descs:
+                if is_overloaded and added_new_import_in_file:
+                    break
+                if not is_overloaded and not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
+                    continue
+                text_edit = self._build_import_text_edit(
+                    is_overloaded=is_overloaded,
+                    target_pkg=info["target_pkg"],
+                    new_name=new_name,
+                    cand_text=cand_text,
+                    desc=desc,
                 )
+                if text_edit is None:
+                    continue
+                st = text_edit["range"]["start"]
+                en = text_edit["range"]["end"]
+                rng_key = (norm_rel, st["line"], st["character"], en["character"], text_edit["newText"])
+                if rng_key in seen_ranges:
+                    continue
+                seen_ranges.add(rng_key)
+                if is_overloaded:
+                    added_new_import_in_file = True
+
+                if use_doc_changes:
+                    if norm_rel in by_norm_rel:
+                        by_norm_rel[norm_rel].setdefault("edits", []).append(text_edit)
+                    else:
+                        new_entry = {
+                            "textDocument": {
+                                "uri": self._ls._resolve_file_uri(cand_rel),
+                                "version": None,
+                            },
+                            "edits": [text_edit],
+                        }
+                        doc_changes.append(new_entry)
+                        by_norm_rel[norm_rel] = new_entry
+                else:
+                    target_uri = by_norm_rel.get(norm_rel)
+                    if target_uri is None:
+                        target_uri = self._ls._resolve_file_uri(cand_rel)
+                        changes_map[target_uri] = []
+                        by_norm_rel[norm_rel] = target_uri
+                    changes_map[target_uri].append(text_edit)
+
+        def _sort_key(te: Any) -> tuple[int, int]:
+            if not isinstance(te, dict):
+                return (0, 0)
+            st = te.get("range", {}).get("start", {}) if isinstance(te.get("range"), dict) else {}
+            return (st.get("line", 0) if _is_int(st.get("line")) else 0, st.get("character", 0) if _is_int(st.get("character")) else 0)
+
+        if use_doc_changes:
+            for entry in by_norm_rel.values():
+                edits = entry.get("edits")
+                if isinstance(edits, list):
+                    edits.sort(key=_sort_key)
+        else:
+            for target_uri in by_norm_rel.values():
+                edits = changes_map.get(target_uri)
+                if isinstance(edits, list):
+                    edits.sort(key=_sort_key)
         return edit
 
 
