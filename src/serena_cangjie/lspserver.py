@@ -144,6 +144,148 @@ def _u16_col_to_char_idx(line_str: str, u16_col: int) -> int:
     return len(line_str)
 
 
+def _u16_col_to_char_idx_strict(line_str: str, u16_col: int) -> int | None:
+    if u16_col < 0:
+        return None
+    u16_seen = 0
+    for idx, ch in enumerate(line_str):
+        if u16_seen == u16_col:
+            return idx
+        u16_seen += len(ch.encode("utf-16-le")) // 2
+        if u16_seen > u16_col:
+            return None
+    return len(line_str) if u16_seen == u16_col else None
+
+
+def _slice_text_u16_range(
+    text: str,
+    start_line: int,
+    start_u16: int,
+    end_line: int,
+    end_u16: int,
+) -> str | None:
+    """Return the substring for a UTF-16 LSP range, or None if invalid/out of bounds."""
+    if start_line < 0 or end_line < start_line:
+        return None
+    if start_line == end_line and end_u16 < start_u16:
+        return None
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if end_line >= len(lines):
+        return None
+    start_idx = _u16_col_to_char_idx_strict(lines[start_line], start_u16)
+    end_idx = _u16_col_to_char_idx_strict(lines[end_line], end_u16)
+    if start_idx is None or end_idx is None:
+        return None
+    if start_line == end_line:
+        return lines[start_line][start_idx:end_idx]
+    middle = lines[start_line + 1 : end_line]
+    return "\n".join([lines[start_line][start_idx:], *middle, lines[end_line][:end_idx]])
+
+
+def _extract_edit_span(te: Any) -> tuple[int, int, int, int, str] | None:
+    if not isinstance(te, dict):
+        return None
+    rng = te.get("range")
+    if not isinstance(rng, dict):
+        return None
+    st, en = rng.get("start"), rng.get("end")
+    if not isinstance(st, dict) or not isinstance(en, dict):
+        return None
+    sl, sc, el, ec = st.get("line"), st.get("character"), en.get("line"), en.get("character")
+    if not (_is_int(sl) and _is_int(sc) and _is_int(el) and _is_int(ec)):
+        return None
+    if (sl, sc) > (el, ec):
+        return None
+    return sl, sc, el, ec, str(te.get("newText", ""))
+
+
+def _edits_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    """Return True if sorted spans ``a <= b`` overlap (adjacent ``a.end == b.start`` is OK)."""
+    a_start, a_end = (a[0], a[1]), (a[2], a[3])
+    b_start, b_end = (b[0], b[1]), (b[2], b[3])
+    if a_start == a_end:
+        return a_start == b_start and b_start == b_end
+    if b_start == b_end:
+        return a_start < b_start < a_end
+    return b_start < a_end
+
+
+def _sanitize_file_edits(
+    edits_list: Any,
+    *,
+    file_text: str | None,
+    old_name: str | None,
+    rel_label: str,
+) -> list[dict[str, Any]]:
+    """Filter mismatched upstream TextEdits, deduplicate, and drop overlapping ranges."""
+    if not isinstance(edits_list, list):
+        return []
+    expected_bare = old_name.strip("`") if old_name else None
+    candidates: list[tuple[int, int, int, int, str, dict[str, Any]]] = []
+    for te in edits_list:
+        span = _extract_edit_span(te)
+        if span is None:
+            log.debug("Dropping malformed rename TextEdit in %s: %r", rel_label, te)
+            continue
+        sl, sc, el, ec, new_text = span
+        if expected_bare is not None and file_text is not None:
+            sliced = _slice_text_u16_range(file_text, sl, sc, el, ec)
+            if sliced is None:
+                log.debug(
+                    "Dropping out-of-bounds rename TextEdit in %s (%d:%d-%d:%d)",
+                    rel_label,
+                    sl,
+                    sc,
+                    el,
+                    ec,
+                )
+                continue
+            if sliced.strip("`") != expected_bare:
+                log.debug(
+                    "Dropping mismatched rename TextEdit in %s (%d:%d-%d:%d): %r != %r",
+                    rel_label,
+                    sl,
+                    sc,
+                    el,
+                    ec,
+                    sliced,
+                    old_name,
+                )
+                continue
+        candidates.append((sl, sc, el, ec, new_text, te))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    kept: list[dict[str, Any]] = []
+    kept_spans: list[tuple[int, int, int, int, str]] = []
+    for sl, sc, el, ec, new_text, te in candidates:
+        cur = (sl, sc, el, ec)
+        duplicate = False
+        overlapping = False
+        for prev_sl, prev_sc, prev_el, prev_ec, prev_new in kept_spans:
+            prev = (prev_sl, prev_sc, prev_el, prev_ec)
+            if prev == cur and prev_new == new_text:
+                duplicate = True
+                break
+            if _edits_overlap(prev, cur):
+                overlapping = True
+                break
+        if duplicate:
+            continue
+        if overlapping:
+            log.warning(
+                "Dropping overlapping rename TextEdit in %s (%d:%d-%d:%d)",
+                rel_label,
+                sl,
+                sc,
+                el,
+                ec,
+            )
+            continue
+        kept.append(te)
+        kept_spans.append((sl, sc, el, ec, new_text))
+    return kept
+
+
 def _extract_identifier_at_u16(text: str, line: int, u16_col: int) -> str | None:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if line < 0 or line >= len(lines):
@@ -657,12 +799,16 @@ class OfficialLspServerBackend:
         new_name: str,
         edit: Any,
     ) -> Any:
-        """Append explicit import edits missing from LSPServer rename (supports documentChanges & changes).
+        """Sanitize upstream edits and append missing explicit import edits (documentChanges & changes).
 
-        For uniquely declared symbols, verified explicit imports are renamed in place.
-        For overloaded top-level declarations, shared ``import`` statements are preserved
-        and the new symbol import is safely added only in files affected by the rename
-        (alias imports are left untouched).
+        1. Validate upstream TextEdits against ``old_name`` (dropping alias/out-of-bounds
+           mismatches such as ``Wp`` or ``Wp(...)`` when renaming ``Waypoint``), deduplicate,
+           and drop overlapping ranges before merging adapter-generated import edits.
+        2. For uniquely declared symbols, verified explicit imports are renamed in place.
+        3. For overloaded top-level declarations, shared ``import`` statements are preserved
+           and the new symbol import is safely added only in files affected by the rename
+           (alias imports are left untouched).
+        4. Empty file entries left after sanitization are removed.
         """
         if not isinstance(edit, dict):
             return edit
@@ -675,52 +821,33 @@ class OfficialLspServerBackend:
             return edit
 
         open_map = self._get_open_buffer_map()
-        info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
-        if info is None:
-            return edit
-
-        decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
-        if not candidates:
-            return edit
-        is_overloaded = decl_count > 1
+        src_text = self._read_project_text(relative_file_path, open_map)
+        old_name = _extract_identifier_at_u16(src_text, line, column) if src_text is not None else None
 
         root = self._ls.repository_root_path
         by_norm_rel: dict[str, Any] = {}
-        seen_ranges: set[tuple[str, int, int, int, str]] = set()
-
-        def _record_edits(norm_rel: str, edits_list: Any) -> None:
-            if not isinstance(edits_list, list):
-                return
-            for te in edits_list:
-                if not isinstance(te, dict):
-                    continue
-                rng = te.get("range")
-                if not isinstance(rng, dict):
-                    continue
-                st, en = rng.get("start"), rng.get("end")
-                if (
-                    isinstance(st, dict)
-                    and isinstance(en, dict)
-                    and _is_int(st.get("line"))
-                    and _is_int(st.get("character"))
-                    and _is_int(en.get("character"))
-                ):
-                    seen_ranges.add(
-                        (norm_rel, st["line"], st["character"], en["character"], str(te.get("newText", "")))
-                    )
+        passthrough_doc_changes: list[Any] = []
+        raw_edits_by_norm_rel: dict[str, list[Any]] = {}
+        display_rel_by_norm_rel: dict[str, str] = {}
 
         if use_doc_changes:
             for entry in doc_changes:
                 if not isinstance(entry, dict):
+                    passthrough_doc_changes.append(entry)
                     continue
                 td = entry.get("textDocument")
                 uri = td.get("uri") if isinstance(td, dict) else None
                 rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive) if isinstance(uri, str) else None
                 if rel is None:
+                    passthrough_doc_changes.append(entry)
                     continue
                 norm_rel = _norm_rel_key(rel, case_insensitive=self._case_insensitive)
-                by_norm_rel[norm_rel] = entry
-                _record_edits(norm_rel, entry.get("edits"))
+                if norm_rel not in by_norm_rel:
+                    by_norm_rel[norm_rel] = entry
+                    display_rel_by_norm_rel[norm_rel] = rel
+                    raw_edits_by_norm_rel[norm_rel] = []
+                if isinstance(entry.get("edits"), list):
+                    raw_edits_by_norm_rel[norm_rel].extend(entry["edits"])
         else:
             for uri, edits_list in changes_map.items():
                 if not isinstance(uri, str):
@@ -729,74 +856,113 @@ class OfficialLspServerBackend:
                 if rel is None:
                     continue
                 norm_rel = _norm_rel_key(rel, case_insensitive=self._case_insensitive)
-                by_norm_rel[norm_rel] = uri
-                _record_edits(norm_rel, edits_list)
+                if norm_rel not in by_norm_rel:
+                    by_norm_rel[norm_rel] = uri
+                    display_rel_by_norm_rel[norm_rel] = rel
+                    raw_edits_by_norm_rel[norm_rel] = []
+                if isinstance(edits_list, list):
+                    raw_edits_by_norm_rel[norm_rel].extend(edits_list)
 
-        affected_rels = set(by_norm_rel.keys())
-        for norm_rel, cand_rel, cand_text, descs in candidates:
-            if is_overloaded and norm_rel not in affected_rels:
-                continue
-            added_new_import_in_file = False
-            for desc in descs:
-                if is_overloaded and added_new_import_in_file:
-                    break
-                if not is_overloaded and not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
-                    continue
-                text_edit = self._build_import_text_edit(
-                    is_overloaded=is_overloaded,
-                    target_pkg=info["target_pkg"],
-                    new_name=new_name,
-                    cand_text=cand_text,
-                    desc=desc,
-                )
-                if text_edit is None:
-                    continue
-                st = text_edit["range"]["start"]
-                en = text_edit["range"]["end"]
-                rng_key = (norm_rel, st["line"], st["character"], en["character"], text_edit["newText"])
-                if rng_key in seen_ranges:
-                    continue
-                seen_ranges.add(rng_key)
-                if is_overloaded:
-                    added_new_import_in_file = True
+        cleaned_edits_by_norm_rel: dict[str, list[dict[str, Any]]] = {}
+        for norm_rel, raw_list in raw_edits_by_norm_rel.items():
+            rel = display_rel_by_norm_rel[norm_rel]
+            file_text = self._read_project_text(rel, open_map)
+            cleaned = _sanitize_file_edits(
+                raw_list,
+                file_text=file_text,
+                old_name=old_name,
+                rel_label=rel,
+            )
+            cleaned_edits_by_norm_rel[norm_rel] = cleaned
 
-                if use_doc_changes:
-                    if norm_rel in by_norm_rel:
-                        by_norm_rel[norm_rel].setdefault("edits", []).append(text_edit)
-                    else:
-                        new_entry = {
-                            "textDocument": {
-                                "uri": self._ls._resolve_file_uri(cand_rel),
-                                "version": None,
-                            },
-                            "edits": [text_edit],
-                        }
-                        doc_changes.append(new_entry)
-                        by_norm_rel[norm_rel] = new_entry
-                else:
-                    target_uri = by_norm_rel.get(norm_rel)
-                    if target_uri is None:
-                        target_uri = self._ls._resolve_file_uri(cand_rel)
-                        changes_map[target_uri] = []
-                        by_norm_rel[norm_rel] = target_uri
-                    changes_map[target_uri].append(text_edit)
+        affected_rels = {nr for nr, edits in cleaned_edits_by_norm_rel.items() if edits}
 
-        def _sort_key(te: Any) -> tuple[int, int]:
-            if not isinstance(te, dict):
-                return (0, 0)
-            st = te.get("range", {}).get("start", {}) if isinstance(te.get("range"), dict) else {}
-            return (st.get("line", 0) if _is_int(st.get("line")) else 0, st.get("character", 0) if _is_int(st.get("character")) else 0)
+        info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
+        if info is not None:
+            decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
+            is_overloaded = decl_count > 1
+            for norm_rel, cand_rel, cand_text, descs in candidates:
+                if is_overloaded and norm_rel not in affected_rels:
+                    continue
+                added_new_import_in_file = False
+                for desc in descs:
+                    if is_overloaded and added_new_import_in_file:
+                        break
+                    if not is_overloaded and not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
+                        continue
+                    text_edit = self._build_import_text_edit(
+                        is_overloaded=is_overloaded,
+                        target_pkg=info["target_pkg"],
+                        new_name=new_name,
+                        cand_text=cand_text,
+                        desc=desc,
+                    )
+                    if text_edit is None:
+                        continue
+                    new_span = _extract_edit_span(text_edit)
+                    if new_span is None:
+                        continue
+                    existing = cleaned_edits_by_norm_rel.setdefault(norm_rel, [])
+                    duplicate = False
+                    overlapping = False
+                    for prev_te in existing:
+                        prev_span = _extract_edit_span(prev_te)
+                        if prev_span is None:
+                            continue
+                        if prev_span == new_span:
+                            duplicate = True
+                            break
+                        a, b = (prev_span[:4], new_span[:4]) if prev_span[:2] <= new_span[:2] else (new_span[:4], prev_span[:4])
+                        if _edits_overlap(a, b):
+                            overlapping = True
+                            break
+                    if duplicate or overlapping:
+                        continue
+                    existing.append(text_edit)
+                    if is_overloaded:
+                        added_new_import_in_file = True
+                    if norm_rel not in by_norm_rel:
+                        display_rel_by_norm_rel[norm_rel] = cand_rel
+                        if use_doc_changes:
+                            by_norm_rel[norm_rel] = {
+                                "textDocument": {
+                                    "uri": self._ls._resolve_file_uri(cand_rel),
+                                    "version": None,
+                                },
+                                "edits": [],
+                            }
+                        else:
+                            by_norm_rel[norm_rel] = self._ls._resolve_file_uri(cand_rel)
+
+        def _sort_key(te: Any) -> tuple[int, int, int, int]:
+            span = _extract_edit_span(te)
+            return span[:4] if span is not None else (0, 0, 0, 0)
 
         if use_doc_changes:
-            for entry in by_norm_rel.values():
-                edits = entry.get("edits")
-                if isinstance(edits, list):
-                    edits.sort(key=_sort_key)
+            rebuilt_doc_changes: list[Any] = list(passthrough_doc_changes)
+            for norm_rel, entry in by_norm_rel.items():
+                edits = cleaned_edits_by_norm_rel.get(norm_rel, [])
+                if not edits:
+                    continue
+                edits.sort(key=_sort_key)
+                entry["edits"] = edits
+                rebuilt_doc_changes.append(entry)
+            edit["documentChanges"] = rebuilt_doc_changes
         else:
-            for target_uri in by_norm_rel.values():
-                edits = changes_map.get(target_uri)
-                if isinstance(edits, list):
-                    edits.sort(key=_sort_key)
+            rebuilt_changes: dict[str, list[dict[str, Any]]] = {}
+            for uri, edits_list in changes_map.items():
+                if not isinstance(uri, str):
+                    continue
+                rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive)
+                if rel is None:
+                    rebuilt_changes[uri] = edits_list
+            for norm_rel, target_uri in by_norm_rel.items():
+                edits = cleaned_edits_by_norm_rel.get(norm_rel, [])
+                if not edits:
+                    continue
+                edits.sort(key=_sort_key)
+                rebuilt_changes[target_uri] = edits
+            edit["changes"] = rebuilt_changes
         return edit
 
 

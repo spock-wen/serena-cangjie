@@ -906,3 +906,137 @@ main(): Int64 {
 
     b2 = subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, capture_output=True, text=True, check=False)
     assert b2.returncode == 0, f"cjpm build failed after overload rename:\nstdout={b2.stdout}\nstderr={b2.stderr}"
+
+
+@pytest.mark.integration
+def test_real_lspserver_alias_import_rename_preserves_alias_bindings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from serena.code_editor import LanguageServerCodeEditor
+    from serena.config.serena_config import ProjectConfig, SerenaConfig
+    from serena.project import Project
+    from serena.symbol import LanguageServerSymbolRetriever
+
+    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolved = resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    assert resolved.sdk_root is not None
+
+    proj = (tmp_path / "routeapp_alias").resolve()
+    for rel in ("src", "src/model", "src/service", "src/ui"):
+        (proj / rel).mkdir(parents=True)
+
+    (proj / "cjpm.toml").write_text(
+        """[package]
+  cjc-version = "1.2.1"
+  name = "routeapp"
+  output-type = "executable"
+  src-dir = "src"
+  version = "0.1.0"
+""",
+        encoding="utf-8",
+    )
+    model_file = proj / "src" / "model" / "waypoint.cj"
+    model_file.write_text(
+        """package routeapp.model
+
+public class Waypoint {
+    public let lat: Float64
+    public let lon: Float64
+
+    public init(lat: Float64, lon: Float64) {
+        this.lat = lat
+        this.lon = lon
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    service_file = proj / "src" / "service" / "planner.cj"
+    service_file.write_text(
+        """package routeapp.service
+
+import routeapp.model.*
+
+public func echoPoint(p: Waypoint): Waypoint {
+    return p
+}
+""",
+        encoding="utf-8",
+    )
+    widgets_file = proj / "src" / "ui" / "widgets.cj"
+    widgets_file.write_text(
+        """package routeapp.ui
+
+import routeapp.model.Waypoint as Wp
+
+public func buildSeed(seed: Wp): Int64 {
+    let a = Wp(1.0, 2.0)
+    let b = Wp(3.0, 4.0)
+    return Int64(seed.lat + a.lat + b.lon)
+}
+""",
+        encoding="utf-8",
+    )
+    main_file = proj / "src" / "main.cj"
+    main_file.write_text(
+        """package routeapp
+
+import routeapp.model.*
+import routeapp.service.echoPoint
+import routeapp.ui.buildSeed
+
+main(): Int64 {
+    let start = echoPoint(Waypoint(0.0, 1.0))
+    println(buildSeed(start))
+    return 0
+}
+""",
+        encoding="utf-8",
+    )
+
+    cjpm_env = build_lspserver_env(resolved.sdk_root, os.environ)
+    cjpm_bin = shutil.which("cjpm", path=cjpm_env.get("PATH"))
+    assert cjpm_bin is not None, f"cjpm not found in PATH={cjpm_env.get('PATH')!r}"
+    b1 = subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b1.returncode == 0, f"cjpm build failed before alias rename:\nstdout={b1.stdout}\nstderr={b1.stderr}"
+
+    before_pids = _list_lspserver_pids()
+    serena_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    proj_cfg = ProjectConfig.autogenerate(proj, serena_cfg, save_to_disk=False, interactive=False)
+    project = Project(project_root=str(proj), project_config=proj_cfg, serena_config=serena_cfg)
+    project.create_language_server_manager()
+    try:
+        editor = LanguageServerCodeEditor(LanguageServerSymbolRetriever(project))
+        msg = editor.rename_symbol("Waypoint", "src/model/waypoint.cj", "CheckPoint")
+        assert "CheckPoint" in msg
+    finally:
+        project.shutdown()
+
+    leaked = _list_lspserver_pids() - before_pids
+    assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
+
+    expected_widgets = """package routeapp.ui
+
+import routeapp.model.CheckPoint as Wp
+
+public func buildSeed(seed: Wp): Int64 {
+    let a = Wp(1.0, 2.0)
+    let b = Wp(3.0, 4.0)
+    return Int64(seed.lat + a.lat + b.lon)
+}
+"""
+    assert widgets_file.read_text(encoding="utf-8") == expected_widgets
+    for p in (model_file, service_file, widgets_file, main_file):
+        content = p.read_text(encoding="utf-8")
+        assert "CheckPointnt" not in content, f"Corrupted token in {p}: {content}"
+        assert not _find_occurrences(p, "Waypoint"), f"Leftover Waypoint in {p}: {content}"
+
+    b2 = subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b2.returncode == 0, f"cjpm build failed after alias rename:\nstdout={b2.stdout}\nstderr={b2.stderr}"

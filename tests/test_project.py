@@ -638,10 +638,10 @@ def test_overload_import_handling_preserves_shared_imports(tmp_path: Path) -> No
     }
     res = backend.augment_rename_edit("src/lib/math.cj", 2, 12, "compute2", edit)
     by_suffix = {e["textDocument"]["uri"].split("/")[-1]: e["edits"] for e in res["documentChanges"]}
-    assert set(by_suffix.keys()) == {"a.cj", "b.cj", "c.cj"}
+    # c.cj only had an alias call `cmp(3)` (!= `compute`); it is filtered out and the empty entry is pruned.
+    assert set(by_suffix.keys()) == {"a.cj", "b.cj"}
     assert any(te["newText"] == "\nimport edge.lib.compute2" for te in by_suffix["a.cj"])
     assert any(te["newText"] == ", compute2" for te in by_suffix["b.cj"])
-    assert len(by_suffix["c.cj"]) == 1  # alias import left untouched
 
 
 def test_import_sync_null_missing_keys_and_exception_safety(
@@ -664,7 +664,19 @@ def test_import_sync_null_missing_keys_and_exception_safety(
     backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
 
     existing_refs = [{"relativePath": "src/a.cj", "range": {"start": {"line": 1, "character": 13}}}]
-    existing_edit = {"documentChanges": [{"textDocument": {"uri": (root / "src/a.cj").as_uri()}, "edits": []}]}
+    existing_edit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": (root / "src/a.cj").as_uri()},
+                "edits": [
+                    {
+                        "range": {"start": {"line": 1, "character": 13}, "end": {"line": 1, "character": 16}},
+                        "newText": "Bar",
+                    }
+                ],
+            }
+        ]
+    }
 
     for bad_def in (
         [{"relativePath": None, "range": {"start": {"line": 1, "character": 13}}}],
@@ -937,3 +949,124 @@ def test_lspserver_on_progress_ignores_unhashable_token() -> None:
     # Must not raise TypeError on unhashable tokens.
     on_progress({"token": ["unhashable"], "value": {"kind": "begin"}})
     on_progress({"token": {"k": "v"}, "value": {"kind": "end"}})
+
+
+def test_augment_rename_edit_filters_alias_mismatches_overlaps_and_empty_entries(tmp_path: Path) -> None:
+    import copy
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import path_to_file_uri
+
+    root = tmp_path.resolve()
+    for rel in ("src/model", "src/ui", "src/junk"):
+        (root / rel).mkdir(parents=True)
+    model_file = root / "src/model/waypoint.cj"
+    model_file.write_text("package routeapp.model\n\npublic class Waypoint {}\n", encoding="utf-8")
+    widgets_file = root / "src/ui/Widgets.cj"
+    widgets_file.write_text(
+        "package routeapp.ui\n\n"
+        "import routeapp.model.Waypoint as Wp\n\n"
+        "public func make(seed: Wp): Wp {\n"
+        "    let a = Wp(1.0, 2.0)\n"
+        "    let b = Wp(3.0, 4.0)\n"
+        "    return a\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    junk_file = root / "src/junk/only_bad.cj"
+    junk_file.write_text("package routeapp.junk\n\nlet x = Wp(0.0, 0.0)\n", encoding="utf-8")
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    doc_syms = MagicMock()
+    doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [{"name": "Waypoint", "selectionRange": {"start": {"line": 2, "character": 13}}}],
+    )
+    fake_ls.request_document_symbols.return_value = doc_syms
+    fake_ls.request_definition.return_value = [
+        {"relativePath": "src/model/waypoint.cj", "range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 21}}}
+    ]
+
+    model_uri = path_to_file_uri(model_file)
+    widgets_lower_uri = path_to_file_uri(root / "src/ui/widgets.cj")
+    junk_uri = path_to_file_uri(junk_file)
+
+    bad_widgets_edits = [
+        {"range": {"start": {"line": 4, "character": 23}, "end": {"line": 4, "character": 25}}, "newText": "CheckPoint"},
+        {"range": {"start": {"line": 5, "character": 12}, "end": {"line": 5, "character": 14}}, "newText": "CheckPoint"},
+        {"range": {"start": {"line": 5, "character": 12}, "end": {"line": 5, "character": 20}}, "newText": "CheckPoint"},
+        {"range": {"start": {"line": 6, "character": 12}, "end": {"line": 6, "character": 14}}, "newText": "CheckPoint"},
+        {"range": {"start": {"line": 6, "character": 12}, "end": {"line": 6, "character": 20}}, "newText": "CheckPoint"},
+    ]
+    model_edits = [
+        {"range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 21}}, "newText": "CheckPoint"},
+        # Duplicate + overlapping edit at same start must be removed.
+        {"range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 21}}, "newText": "CheckPoint"},
+    ]
+    junk_edits = [
+        {"range": {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 10}}, "newText": "CheckPoint"},
+    ]
+
+    # Case-insensitive Windows check with documentChanges.
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock(), case_insensitive=True)
+    dc_edit = {
+        "documentChanges": [
+            {"textDocument": {"uri": model_uri, "version": 1}, "edits": copy.deepcopy(model_edits)},
+            {"textDocument": {"uri": widgets_lower_uri, "version": -1}, "edits": copy.deepcopy(bad_widgets_edits)},
+            {"textDocument": {"uri": junk_uri, "version": -1}, "edits": copy.deepcopy(junk_edits)},
+        ]
+    }
+    res_dc = backend.augment_rename_edit("src/model/waypoint.cj", 2, 13, "CheckPoint", dc_edit)
+    by_name = {e["textDocument"]["uri"].rsplit("/", 1)[-1].lower(): e["edits"] for e in res_dc["documentChanges"]}
+    assert set(by_name.keys()) == {"waypoint.cj", "widgets.cj"}  # junk.cj pruned!
+    assert len(by_name["waypoint.cj"]) == 1
+    assert by_name["widgets.cj"] == [
+        {"range": {"start": {"line": 2, "character": 22}, "end": {"line": 2, "character": 30}}, "newText": "CheckPoint"}
+    ]
+
+    # Same verification for changes-only WorkspaceEdit.
+    ch_edit = {
+        "changes": {
+            model_uri: copy.deepcopy(model_edits),
+            widgets_lower_uri: copy.deepcopy(bad_widgets_edits),
+            junk_uri: copy.deepcopy(junk_edits),
+        }
+    }
+    res_ch = backend.augment_rename_edit("src/model/waypoint.cj", 2, 13, "CheckPoint", ch_edit)
+    by_name_ch = {u.rsplit("/", 1)[-1].lower(): es for u, es in res_ch["changes"].items()}
+    assert set(by_name_ch.keys()) == {"waypoint.cj", "widgets.cj"}
+    assert len(by_name_ch["waypoint.cj"]) == 1
+    assert by_name_ch["widgets.cj"] == [
+        {"range": {"start": {"line": 2, "character": 22}, "end": {"line": 2, "character": 30}}, "newText": "CheckPoint"}
+    ]
+
+    # When cursor is on the alias `Wp` itself (old_name == "Wp"), valid `Wp` edits survive
+    # while the out-of-range overlapping `Wp(1.0, ` edit is still dropped.
+    fake_ls.request_definition.return_value = [
+        {"relativePath": "src/ui/Widgets.cj", "range": {"start": {"line": 4, "character": 23}, "end": {"line": 4, "character": 25}}}
+    ]
+    alias_self = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": widgets_lower_uri, "version": 1},
+                "edits": [
+                    {"range": {"start": {"line": 4, "character": 23}, "end": {"line": 4, "character": 25}}, "newText": "Pt"},
+                    {"range": {"start": {"line": 5, "character": 12}, "end": {"line": 5, "character": 14}}, "newText": "Pt"},
+                    {"range": {"start": {"line": 5, "character": 12}, "end": {"line": 5, "character": 20}}, "newText": "Pt"},
+                ],
+            }
+        ]
+    }
+    res_alias = backend.augment_rename_edit("src/ui/Widgets.cj", 4, 23, "Pt", alias_self)
+    assert len(res_alias["documentChanges"]) == 1
+    assert res_alias["documentChanges"][0]["edits"] == [
+        {"range": {"start": {"line": 4, "character": 23}, "end": {"line": 4, "character": 25}}, "newText": "Pt"},
+        {"range": {"start": {"line": 5, "character": 12}, "end": {"line": 5, "character": 14}}, "newText": "Pt"},
+    ]
