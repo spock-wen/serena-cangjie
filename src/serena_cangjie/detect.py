@@ -43,7 +43,10 @@ RENAME_EMPTY_EDIT_WARNING = (
     "Official LSPServer may return empty or null rename edits (e.g. {'documentChanges': null}) "
     "when parameter/return types fail to resolve (missing dependencies or macro errors) or due to "
     "upstream limitations. serena-cangjie raises SolidLSPException on 0-edit renames only (it does "
-    "not detect partial edits); still verify replaced occurrence counts on disk and run 'cjpm build'."
+    "not detect partial edits); still verify replaced occurrence counts on disk and run 'cjpm build'. "
+    "If the language server crashes during a request, serena-cangjie restarts the session "
+    "automatically so later requests do not fail with Broken pipe, and reports the crashing "
+    "request without applying edits (WEN-30)."
 )
 
 INDEX_SYNC_WARNING = (

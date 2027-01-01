@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **LSP crash fallback (WEN-30)**: When the language server crashes during rename/references/definition/document-symbols/full-symbol-tree (e.g. `HalftonePass.render`/`Geometries.update` on three-cj), the adapter now restarts the session automatically so later requests do not fail with Broken pipe, and raises an actionable `SolidLSPException` naming the request, stating no edits were applied, instead of a raw params dump. The crashing request is not retried automatically. Empty-rename diagnostics now distinguish undeclared-type (build passes = LSP indexing limitation, check `multiModuleOption`/`targetLib`, do not grep batch-replace) from no-diagnostics (check position/definition first). Verified: three-cj `Geometries.update` crash -> auto-restart -> next document-symbols request succeeds; unit tests 99 passed.
+
 ## [0.1.0] - 2027-01-01
 
 Initial public release of `serena-cangjie`, distributed via GitHub Releases and GitHub `git+https` (not yet published to PyPI).

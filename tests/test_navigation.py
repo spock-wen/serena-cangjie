@@ -3124,3 +3124,141 @@ public class PatrolGame {
 
     b_post = subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, capture_output=True, text=True, check=False)
     assert b_post.returncode == 0, f"cjpm build failed after mixed-batch rename:\n{b_post.stdout}\n{b_post.stderr}"
+
+
+def _make_ls_for_crash_test(tmp_path: Path):  # type: ignore[no-untyped-def]
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+
+    sdk = tmp_path / "cangjie"
+    exe = _make_fake_sdk(sdk, system=platform.system())
+    repo = (tmp_path / "crash_repo").resolve()
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "geo.cj").write_text(
+        "package demo\n\npublic class Geometries {\n    public func update(): Unit {}\n}\n",
+        encoding="utf-8",
+    )
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(exe)}},
+    )
+    ls = CangjieLanguageServer(cfg, str(repo), settings)
+    ls.server_started = True
+    ls._backend.sync_file_system_changes = lambda: None  # type: ignore[method-assign]
+    import contextlib as _ctx
+
+    ls.open_file = lambda *_a, **_kw: _ctx.nullcontext()  # type: ignore[method-assign]
+    return ls
+
+
+def test_rename_lsp_crash_restarts_session_and_raises_actionable_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WEN-30: a crashing rename must not poison later requests with Broken pipe."""
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.ls_process import LanguageServerTerminatedException
+
+    ls = _make_ls_for_crash_test(tmp_path)
+    calls: list[str] = []
+    ls.stop = lambda *_a, **_kw: calls.append("stop")  # type: ignore[method-assign]
+    ls.start = lambda *_a, **_kw: calls.append("start") or ls  # type: ignore[method-assign]
+
+    def _crash(*_a: object, **_kw: object) -> object:
+        raise SolidLSPException(
+            "Error processing request textDocument/rename",
+            cause=LanguageServerTerminatedException("stdout terminated", None),
+        )
+
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", _crash)
+    with pytest.raises(SolidLSPException) as exc_info:
+        ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    msg = str(exc_info.value)
+    assert calls == ["stop", "start"], "crash must restart the session exactly once"
+    assert "crashed during rename at src/geo.cj:4:16" in msg
+    assert "no edits were applied" in msg
+    assert "restarted automatically" in msg
+    assert "cjpm build" in msg
+    assert "Broken pipe" not in msg
+
+
+def test_rename_lsp_crash_restart_failure_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.ls_process import LanguageServerTerminatedException
+
+    ls = _make_ls_for_crash_test(tmp_path)
+    ls.stop = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    def _bad_start(*_a: object, **_kw: object) -> object:
+        raise RuntimeError("cannot spawn LSPServer")
+
+    ls.start = _bad_start  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        SolidLanguageServer,
+        "request_rename_symbol_edit",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            SolidLSPException("boom", cause=LanguageServerTerminatedException("dead", None))
+        ),
+    )
+    with pytest.raises(SolidLSPException) as exc_info:
+        ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    assert "Automatic restart failed (cannot spawn LSPServer)" in str(exc_info.value)
+    assert "restart the LS session manually" in str(exc_info.value)
+
+
+def test_non_crash_rename_error_does_not_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+
+    ls = _make_ls_for_crash_test(tmp_path)
+    calls: list[str] = []
+    ls.stop = lambda *_a, **_kw: calls.append("stop")  # type: ignore[method-assign]
+    ls.start = lambda *_a, **_kw: calls.append("start") or ls  # type: ignore[method-assign]
+    ls.is_running = lambda: True  # type: ignore[method-assign]
+    ls.server.is_running = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        SolidLanguageServer,
+        "request_rename_symbol_edit",
+        lambda *_a, **_kw: (_ for _ in ()).throw(SolidLSPException("plain upstream error")),
+    )
+    with pytest.raises(SolidLSPException, match="plain upstream error"):
+        ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    assert calls == []
+
+
+def test_empty_rename_diagnostic_hints_are_case_specific() -> None:
+    """WEN-30: undeclared-type vs no-diagnostics hints must not mislead."""
+    from solidlsp.ls_exceptions import SolidLSPException
+
+    from serena_cangjie.lspserver import ensure_non_empty_rename_edit
+
+    base = dict(
+        backend_kind="lspserver",
+        relative_file_path="src/geo.cj",
+        line=3,
+        column=16,
+        new_name="updateRenamed",
+        old_name="update",
+    )
+    with pytest.raises(SolidLSPException) as e1:
+        ensure_non_empty_rename_edit(
+            {"documentChanges": None},
+            diagnostic_summary="file has 7 error diagnostic(s) (e.g. L4:26 code=66: undeclared type name 'Object3D')",
+            **base,  # type: ignore[arg-type]
+        )
+    msg1 = str(e1.value)
+    assert "if the build passes, this is an LSP indexing limitation" in msg1
+    assert "do not grep batch-replace" in msg1
+
+    with pytest.raises(SolidLSPException) as e2:
+        ensure_non_empty_rename_edit({"documentChanges": None}, diagnostic_summary="", **base)  # type: ignore[arg-type]
+    msg2 = str(e2.value)
+    assert "No error diagnostics were reported" in msg2
+    assert "definition/references first" in msg2

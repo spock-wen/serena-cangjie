@@ -797,11 +797,31 @@ def ensure_non_empty_rename_edit(
     detail_parts = [f"upstream returned {payload_desc}"]
     if diagnostic_summary:
         detail_parts.append(diagnostic_summary)
+    if "undeclared type" in diagnostic_summary:
+        hint = (
+            "The language server could not resolve type(s) in this file. Run 'cjpm build' first: "
+            "if the build fails, fix the missing/unbuilt dependencies (including macro packages); "
+            "if the build passes, this is an LSP indexing limitation (e.g. git dependencies or "
+            "macros the server cannot load), not necessarily missing dependencies -- check "
+            "multiModuleOption/targetLib or restart the LS session. Rename manually verifying "
+            "on-disk occurrence counts; do not grep batch-replace, same-name symbols would be "
+            "silently mis-edited and the compiler would not report it."
+        )
+    elif diagnostic_summary:
+        hint = (
+            "This file has error diagnostics, so the server could not resolve the symbol. "
+            "Fix the diagnostics (run 'cjpm build' to check), then retry; verify replaced "
+            "occurrences on disk after renaming."
+        )
+    else:
+        hint = (
+            "No error diagnostics were reported for this file. Check the position is on the "
+            "symbol declaration (definition/references first); the symbol may not be renameable "
+            "upstream. Verify replaced occurrences on disk and run 'cjpm build'."
+        )
     raise SolidLSPException(
         f"{backend_label} returned no rename edits (0 edits) for {symbol_label}{location_label} "
-        f"-> '{new_name}' ({'; '.join(detail_parts)}). "
-        "This usually indicates unresolved types/missing dependencies or an upstream language server limitation; "
-        "verify replaced occurrences on disk and run 'cjpm build'."
+        f"-> '{new_name}' ({'; '.join(detail_parts)}). {hint}"
     )
 
 

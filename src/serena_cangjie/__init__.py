@@ -103,6 +103,61 @@ class CangjieLanguageServer(SolidLanguageServer):
     def _start_server(self) -> None:
         self._backend.start_server()
 
+    def _restart_after_crash(self) -> tuple[bool, str]:
+        """Best-effort stop()/start() so a crashed LS does not poison later requests."""
+        try:
+            self.stop()
+        except Exception as exc:  # stop() is documented never to raise; be defensive
+            log.warning("stop() after LS crash failed: %s", exc)
+        try:
+            self.start()
+            return True, ""
+        except Exception as exc:
+            log.warning("Restart after LS crash failed: %s", exc)
+            return False, str(exc)
+
+    def _call_with_crash_fallback(self, label: str, fn: Any) -> Any:
+        """Run ``fn``; on LS termination restart the session and raise an actionable error.
+
+        Upstream LSPServer can crash on a single rename (e.g. macro-heavy files);
+        without this, every later request in the session fails with Broken pipe.
+        The crashing request itself is not retried automatically (a deterministic
+        crash would just burn a second indexing cycle); the healed session lets
+        the caller retry explicitly or move on to other symbols.
+        """
+        try:
+            return fn()
+        except Exception as exc:
+            from solidlsp.ls_exceptions import SolidLSPException
+
+            from .lspserver import _is_server_terminated_error
+
+            if getattr(exc, "_serena_cangjie_crash_fallback", False):
+                raise
+            if not getattr(self, "server_started", False) or not _is_server_terminated_error(self, exc):
+                raise
+            backend_label = "official LSPServer" if self._backend.kind == "lspserver" else self._backend.kind
+            restarted, restart_error = self._restart_after_crash()
+            if restarted:
+                session_note = (
+                    "The LS session was restarted automatically, so later requests can proceed; "
+                    "retry this request explicitly if needed (it may crash again on the same symbol)."
+                )
+            else:
+                session_note = (
+                    f"Automatic restart failed ({restart_error}); restart the LS session manually "
+                    "before further requests."
+                )
+            wrapped = SolidLSPException(
+                f"{backend_label} crashed during {label}; no edits were applied. {session_note} "
+                "This is an upstream language server limitation (often macro packages or types "
+                "the server cannot load); run 'cjpm build' to check the project, and rename "
+                "manually verifying on-disk occurrence counts instead of grep batch-replacing.",
+                cause=exc if isinstance(exc, Exception) else None,
+            )
+            wrapped._serena_cangjie_crash_fallback = True  # type: ignore[attr-defined]
+            raise wrapped from exc
+
     @override
     def notify_files_created(self, relative_file_paths: Sequence[str]) -> None:
         if self._backend.kind == "lspserver":
@@ -113,11 +168,18 @@ class CangjieLanguageServer(SolidLanguageServer):
         self,
         within_relative_path: str | None = None,
     ) -> list[ls_types.UnifiedSymbolInformation]:
-        if self._backend.kind == "lspserver":
-            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
-            with self._backend._suppress_file_sync():  # type: ignore[union-attr]
-                return super().request_full_symbol_tree(within_relative_path=within_relative_path)
-        return super().request_full_symbol_tree(within_relative_path=within_relative_path)
+        def _once() -> list[ls_types.UnifiedSymbolInformation]:
+            if self._backend.kind == "lspserver":
+                self._backend.sync_file_system_changes()  # type: ignore[union-attr]
+                with self._backend._suppress_file_sync():  # type: ignore[union-attr]
+                    return super(CangjieLanguageServer, self).request_full_symbol_tree(
+                        within_relative_path=within_relative_path
+                    )
+            return super(CangjieLanguageServer, self).request_full_symbol_tree(
+                within_relative_path=within_relative_path
+            )
+
+        return self._call_with_crash_fallback("request_full_symbol_tree", _once)
 
     @override
     def request_document_symbols(
@@ -125,27 +187,42 @@ class CangjieLanguageServer(SolidLanguageServer):
         relative_file_path: str,
         file_buffer: LSPFileBuffer | None = None,
     ) -> DocumentSymbols:
-        if self._backend.kind == "lspserver" and file_buffer is None:
-            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
-        return super().request_document_symbols(relative_file_path, file_buffer=file_buffer)
+        def _once() -> DocumentSymbols:
+            if self._backend.kind == "lspserver" and file_buffer is None:
+                self._backend.sync_file_system_changes()  # type: ignore[union-attr]
+            return super(CangjieLanguageServer, self).request_document_symbols(
+                relative_file_path, file_buffer=file_buffer
+            )
+
+        return self._call_with_crash_fallback(f"document symbols for {relative_file_path}", _once)
 
     @override
     def request_definition(self, relative_file_path: str, line: int, column: int) -> list[Any]:
-        if self._backend.kind == "lspserver":
-            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
-        return super().request_definition(relative_file_path, line, column)
+        def _once() -> list[Any]:
+            if self._backend.kind == "lspserver":
+                self._backend.sync_file_system_changes()  # type: ignore[union-attr]
+            return super(CangjieLanguageServer, self).request_definition(relative_file_path, line, column)
+
+        return self._call_with_crash_fallback(
+            f"definition at {relative_file_path}:{line + 1}:{column}", _once
+        )
 
     @override
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[Any]:
-        if self._backend.kind == "lspserver":
-            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
-        base_refs_fn = super().request_references
-        refs = base_refs_fn(relative_file_path, line, column)
-        if self._backend.kind == "lspserver":
-            return self._backend.augment_references(
-                relative_file_path, line, column, refs, base_refs_fn=base_refs_fn
-            )  # type: ignore[union-attr]
-        return refs
+        def _once() -> list[Any]:
+            if self._backend.kind == "lspserver":
+                self._backend.sync_file_system_changes()  # type: ignore[union-attr]
+            base_refs_fn = super(CangjieLanguageServer, self).request_references
+            refs = base_refs_fn(relative_file_path, line, column)
+            if self._backend.kind == "lspserver":
+                return self._backend.augment_references(
+                    relative_file_path, line, column, refs, base_refs_fn=base_refs_fn
+                )  # type: ignore[union-attr]
+            return refs
+
+        return self._call_with_crash_fallback(
+            f"references at {relative_file_path}:{line + 1}:{column}", _once
+        )
 
     @override
     def request_rename_symbol_edit(
@@ -157,39 +234,46 @@ class CangjieLanguageServer(SolidLanguageServer):
     ) -> Any:
         from .lspserver import count_workspace_edit_changes, ensure_non_empty_rename_edit
 
-        if self._backend.kind == "lspserver":
-            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
-        open_ctx = (
-            self.open_file(relative_file_path)
-            if self._backend.kind == "lspserver" and getattr(self, "server_started", False)
-            else contextlib.nullcontext()
-        )
-        old_name: str | None = None
-        diagnostic_summary = ""
-        diag_gen_before: int | None = None
-        with open_ctx:
+        def _once() -> Any:
             if self._backend.kind == "lspserver":
-                diag_gen_before = self._backend.get_diagnostics_generation(relative_file_path)  # type: ignore[union-attr]
-            edit = super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
-            if self._backend.kind == "lspserver":
-                edit = self._backend.augment_rename_edit(relative_file_path, line, column, new_name, edit)  # type: ignore[union-attr]
-                if count_workspace_edit_changes(edit) == 0:
-                    old_name = self._backend.read_symbol_name_at(relative_file_path, line, column)  # type: ignore[union-attr]
-                    diagnostic_summary = self._backend.describe_rename_diagnostics(
-                        relative_file_path,
-                        line,
-                        after_generation=diag_gen_before,
-                        wait_timeout=0.5,
-                    )  # type: ignore[union-attr]
-        return ensure_non_empty_rename_edit(
-            edit,
-            backend_kind=self._backend.kind,
-            relative_file_path=relative_file_path,
-            line=line,
-            column=column,
-            new_name=new_name,
-            old_name=old_name,
-            diagnostic_summary=diagnostic_summary,
+                self._backend.sync_file_system_changes()  # type: ignore[union-attr]
+            open_ctx = (
+                self.open_file(relative_file_path)
+                if self._backend.kind == "lspserver" and getattr(self, "server_started", False)
+                else contextlib.nullcontext()
+            )
+            old_name: str | None = None
+            diagnostic_summary = ""
+            diag_gen_before: int | None = None
+            with open_ctx:
+                if self._backend.kind == "lspserver":
+                    diag_gen_before = self._backend.get_diagnostics_generation(relative_file_path)  # type: ignore[union-attr]
+                edit = super(CangjieLanguageServer, self).request_rename_symbol_edit(
+                    relative_file_path, line, column, new_name
+                )
+                if self._backend.kind == "lspserver":
+                    edit = self._backend.augment_rename_edit(relative_file_path, line, column, new_name, edit)  # type: ignore[union-attr]
+                    if count_workspace_edit_changes(edit) == 0:
+                        old_name = self._backend.read_symbol_name_at(relative_file_path, line, column)  # type: ignore[union-attr]
+                        diagnostic_summary = self._backend.describe_rename_diagnostics(
+                            relative_file_path,
+                            line,
+                            after_generation=diag_gen_before,
+                            wait_timeout=0.5,
+                        )  # type: ignore[union-attr]
+            return ensure_non_empty_rename_edit(
+                edit,
+                backend_kind=self._backend.kind,
+                relative_file_path=relative_file_path,
+                line=line,
+                column=column,
+                new_name=new_name,
+                old_name=old_name,
+                diagnostic_summary=diagnostic_summary,
+            )
+
+        return self._call_with_crash_fallback(
+            f"rename at {relative_file_path}:{line + 1}:{column} -> '{new_name}'", _once
         )
 
 
