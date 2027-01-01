@@ -19,6 +19,7 @@ from .detect import (
     CJLS_INSTALL_GUIDANCE,
     GPL_NOTICE,
     MACRO_SECURITY_WARNING,
+    RENAME_EMPTY_EDIT_WARNING,
     ResolvedBackend,
     VALID_BACKENDS,
     probe_environment,
@@ -172,7 +173,7 @@ def collect_doctor_report(
         is_project_trusted=is_project_trusted,
     )
     registered, serena_version, ep_value, reg_error = _check_registration()
-    warnings = [MACRO_SECURITY_WARNING]
+    warnings = [MACRO_SECURITY_WARNING, RENAME_EMPTY_EDIT_WARNING]
     if not is_project_trusted:
         warnings.append(
             "With is_project_trusted=False and backend='auto', serena-cangjie fails closed: "

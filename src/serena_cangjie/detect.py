@@ -39,6 +39,13 @@ GPL_NOTICE = (
     "its runtime dependency serena-agent is licensed under GPL-3.0-or-later."
 )
 
+RENAME_EMPTY_EDIT_WARNING = (
+    "Official LSPServer may return empty or null rename edits (e.g. {'documentChanges': null}) "
+    "when parameter/return types fail to resolve (missing dependencies or macro errors) or due to "
+    "upstream limitations. serena-cangjie raises SolidLSPException on 0-edit renames instead of "
+    "succeeding silently; still verify replaced occurrence counts on disk and run 'cjpm build'."
+)
+
 
 @dataclass(frozen=True)
 class ResolvedBackend:

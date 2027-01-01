@@ -702,6 +702,89 @@ def _is_top_level_root_symbol(doc_symbols: Any, def_line: int, def_col: int) -> 
     return is_root
 
 
+def count_workspace_edit_changes(edit: Any) -> int:
+    """Count concrete TextEdits and resource operations inside an LSP WorkspaceEdit."""
+    if not isinstance(edit, Mapping):
+        return 0
+    total = 0
+    doc_changes = edit.get("documentChanges")
+    if isinstance(doc_changes, list):
+        for entry in doc_changes:
+            if not isinstance(entry, Mapping):
+                continue
+            edits_list = entry.get("edits")
+            if isinstance(edits_list, list):
+                total += len(edits_list)
+            elif entry.get("kind") in ("create", "rename", "delete"):
+                total += 1
+        return total
+    changes = edit.get("changes")
+    if isinstance(changes, Mapping):
+        for edits_list in changes.values():
+            if isinstance(edits_list, list):
+                total += len(edits_list)
+    return total
+
+
+def _format_diagnostic_summary(diags: list[dict[str, Any]], target_line: int, *, limit: int = 3) -> str:
+    errors = [d for d in diags if isinstance(d, dict) and d.get("severity") == 1]
+    if not errors:
+        return ""
+    near = [
+        d
+        for d in errors
+        if isinstance(d.get("range"), dict)
+        and isinstance(d["range"].get("start"), dict)
+        and _is_int(d["range"]["start"].get("line"))
+        and target_line - 2 <= d["range"]["start"]["line"] <= target_line + 2
+    ]
+    sample = (near if near else errors)[:limit]
+    parts: list[str] = []
+    for d in sample:
+        start = d.get("range", {}).get("start", {}) if isinstance(d.get("range"), dict) else {}
+        ln = start.get("line")
+        col = start.get("character")
+        loc = f"L{ln + 1}:{col}" if _is_int(ln) and _is_int(col) else "L?"
+        code = d.get("code")
+        code_str = f" code={code}" if code is not None else ""
+        msg = str(d.get("message", "")).replace("\n", " ").strip()
+        if len(msg) > 120:
+            msg = msg[:117] + "..."
+        parts.append(f"{loc}{code_str}: {msg}")
+    return f"file has {len(errors)} error diagnostic(s) (e.g. {'; '.join(parts)})"
+
+
+def ensure_non_empty_rename_edit(
+    edit: Any,
+    *,
+    backend_kind: str,
+    relative_file_path: str,
+    line: int,
+    column: int,
+    new_name: str,
+    old_name: str | None = None,
+    diagnostic_summary: str = "",
+) -> Any:
+    """Raise SolidLSPException when a rename response contains zero actionable edits."""
+    if count_workspace_edit_changes(edit) > 0:
+        return edit
+    backend_label = "official LSPServer" if backend_kind == "lspserver" else backend_kind
+    symbol_label = f"'{old_name}' at " if old_name else ""
+    location_label = f"{relative_file_path}:{line + 1}:{column}"
+    payload_desc = repr(edit)
+    if len(payload_desc) > 120:
+        payload_desc = payload_desc[:117] + "..."
+    detail_parts = [f"upstream returned {payload_desc}"]
+    if diagnostic_summary:
+        detail_parts.append(diagnostic_summary)
+    raise SolidLSPException(
+        f"{backend_label} returned no rename edits (0 edits) for {symbol_label}{location_label} "
+        f"-> '{new_name}' ({'; '.join(detail_parts)}). "
+        "This usually indicates unresolved types/missing dependencies or an upstream language server limitation; "
+        "verify replaced occurrences on disk and run 'cjpm build'."
+    )
+
+
 class OfficialLspServerBackend:
     """Backend strategy wrapping Huawei's official Cangjie SDK LSPServer binary."""
 
@@ -733,6 +816,9 @@ class OfficialLspServerBackend:
         self._file_scan_cache: dict[
             str, tuple[int, int, str | None, bool, dict[str, int], frozenset[tuple[str, str]]]
         ] = {}
+        self._diagnostics_lock = threading.Lock()
+        self._diagnostics_cond = threading.Condition(self._diagnostics_lock)
+        self._diagnostics_by_file: dict[str, list[dict[str, Any]]] = {}
 
         if not ls.config.is_project_trusted:
             log.warning(MACRO_SECURITY_WARNING)
@@ -1048,6 +1134,9 @@ class OfficialLspServerBackend:
         self._allowed_roots_cache_key = None
         self._allowed_roots_cache = []
         self._file_scan_cache.clear()
+        with self._diagnostics_cond:
+            self._diagnostics_by_file.clear()
+            self._diagnostics_cond.notify_all()
 
         def _noop(_params: Any) -> None:
             return None
@@ -1083,7 +1172,7 @@ class OfficialLspServerBackend:
         server.on_notification("window/workDoneProgress/create", _noop)
         server.on_notification("window/logMessage", _on_log_message)
         server.on_notification("window/showMessage", _on_log_message)
-        server.on_notification("textDocument/publishDiagnostics", _noop)
+        server.on_notification("textDocument/publishDiagnostics", self._record_diagnostics)
         server.on_notification("$/progress", _on_progress)
 
         log.info("Starting official Cangjie LSPServer: %s", self._resolved.executable)
@@ -1113,6 +1202,48 @@ class OfficialLspServerBackend:
                     "LSPServer did not complete initial indexing progress within %.1fs; proceeding anyway",
                     wait_timeout,
                 )
+
+    def _record_diagnostics(self, params: Any) -> None:
+        if not isinstance(params, Mapping):
+            return
+        uri = params.get("uri")
+        diags = params.get("diagnostics")
+        if not isinstance(uri, str) or not isinstance(diags, list):
+            return
+        abs_path = abs_path_from_uri(uri)
+        if not abs_path:
+            return
+        key = _norm_abs_key(abs_path, case_insensitive=self._case_insensitive)
+        with self._diagnostics_cond:
+            if diags:
+                self._diagnostics_by_file[key] = [d for d in diags if isinstance(d, dict)]
+            else:
+                self._diagnostics_by_file.pop(key, None)
+            self._diagnostics_cond.notify_all()
+
+    def read_symbol_name_at(self, relative_file_path: str, line: int, column: int) -> str | None:
+        open_map = self._get_open_buffer_map()
+        src_text = self._read_project_text(relative_file_path, open_map)
+        return _extract_identifier_at_u16(src_text, line, column) if src_text is not None else None
+
+    def describe_rename_diagnostics(
+        self,
+        relative_file_path: str,
+        line: int,
+        *,
+        wait_timeout: float = 0.0,
+    ) -> str:
+        abs_path = _resolve_abs_path_str(os.path.join(self._ls.repository_root_path, relative_file_path))
+        key = _norm_abs_key(abs_path, case_insensitive=self._case_insensitive)
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        with self._diagnostics_cond:
+            while key not in self._diagnostics_by_file and wait_timeout > 0.0 and _is_ls_alive(self._ls):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._diagnostics_cond.wait(timeout=remaining)
+            diags = list(self._diagnostics_by_file.get(key, ()))
+        return _format_diagnostic_summary(diags, line)
 
     def _get_open_buffer_map(self) -> dict[str, tuple[str, str]]:
         """Return ``{norm_abs_key: (abs_path, contents)}`` for in-memory SolidLSP buffers."""
@@ -1616,6 +1747,8 @@ class OfficialLspServerBackend:
         use_doc_changes = isinstance(doc_changes, list) and bool(doc_changes)
         use_changes = (not use_doc_changes) and isinstance(changes_map, dict) and bool(changes_map)
         if not use_doc_changes and not use_changes:
+            return edit
+        if count_workspace_edit_changes(edit) == 0:
             return edit
 
         open_map = self._get_open_buffer_map()

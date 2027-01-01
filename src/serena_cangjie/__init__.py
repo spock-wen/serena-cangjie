@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -118,10 +119,34 @@ class CangjieLanguageServer(SolidLanguageServer):
         column: int,
         new_name: str,
     ) -> Any:
-        edit = super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
-        if self._backend.kind == "lspserver":
-            return self._backend.augment_rename_edit(relative_file_path, line, column, new_name, edit)  # type: ignore[union-attr]
-        return edit
+        from .lspserver import count_workspace_edit_changes, ensure_non_empty_rename_edit
+
+        open_ctx = (
+            self.open_file(relative_file_path)
+            if self._backend.kind == "lspserver" and getattr(self, "server_started", False)
+            else contextlib.nullcontext()
+        )
+        old_name: str | None = None
+        diagnostic_summary = ""
+        with open_ctx:
+            edit = super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
+            if self._backend.kind == "lspserver":
+                edit = self._backend.augment_rename_edit(relative_file_path, line, column, new_name, edit)  # type: ignore[union-attr]
+                if count_workspace_edit_changes(edit) == 0:
+                    old_name = self._backend.read_symbol_name_at(relative_file_path, line, column)  # type: ignore[union-attr]
+                    diagnostic_summary = self._backend.describe_rename_diagnostics(
+                        relative_file_path, line, wait_timeout=0.5
+                    )  # type: ignore[union-attr]
+        return ensure_non_empty_rename_edit(
+            edit,
+            backend_kind=self._backend.kind,
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+            new_name=new_name,
+            old_name=old_name,
+            diagnostic_summary=diagnostic_summary,
+        )
 
 
 CANGJIE_LS_ID = ExternalLanguageServerId(

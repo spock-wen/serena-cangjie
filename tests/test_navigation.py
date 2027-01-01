@@ -2046,3 +2046,265 @@ def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
     assert _own_lsp_pid() is None
     for pid in (killed_pid, restarted_pid):
         assert not _pid_is_alive(pid), f"Process {pid} is still alive"
+
+
+@pytest.mark.parametrize(
+    "empty_payload",
+    [
+        None,
+        {},
+        {"documentChanges": None},
+        {"documentChanges": []},
+        {"documentChanges": [{"textDocument": {"uri": "file:///tmp/a.cj", "version": None}, "edits": []}]},
+        {"changes": None},
+        {"changes": {}},
+        {"changes": {"file:///tmp/a.cj": []}},
+    ],
+)
+def test_rename_rejects_empty_or_null_workspace_edit_for_lspserver_and_cjls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_payload: object
+) -> None:
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.project import path_to_file_uri
+
+    sdk = tmp_path / "cangjie"
+    exe = _make_fake_sdk(sdk, system=platform.system())
+    repo = (tmp_path / "wen27_repo").resolve()
+    (repo / "src").mkdir(parents=True)
+    src_file = repo / "src" / "geo.cj"
+    src_file.write_text(
+        "package demo\n\npublic class Geometries {\n    public func update(g: MissingType): Unit {}\n}\n",
+        encoding="utf-8",
+    )
+    src_uri = path_to_file_uri(src_file)
+
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    lsp_settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(exe)}},
+    )
+    ls = CangjieLanguageServer(cfg, str(repo), lsp_settings)
+
+    # Seed published error diagnostics for src/geo.cj to verify actionable error context
+    ls._backend._record_diagnostics(
+        {
+            "uri": src_uri,
+            "diagnostics": [
+                {
+                    "severity": 1,
+                    "code": 66,
+                    "message": "undeclared type name 'MissingType'",
+                    "range": {"start": {"line": 3, "character": 26}, "end": {"line": 3, "character": 37}},
+                },
+                {
+                    "severity": 2,
+                    "code": 1022,
+                    "message": "unused import",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                },
+            ],
+        }
+    )
+
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", lambda *_a, **_kw: empty_payload)
+    with pytest.raises(SolidLSPException) as exc_info:
+        ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    msg = str(exc_info.value)
+    assert "official LSPServer" in msg
+    assert "update" in msg
+    assert "updateRenamed" in msg
+    assert "src/geo.cj:4:16" in msg
+    assert "0" in msg
+    assert "undeclared type name 'MissingType'" in msg
+    assert "code=66" in msg
+    assert "unused import" not in msg
+
+    # cjls backend also fails explicitly instead of silently returning empty/null edits
+    cjls_bin = tmp_path / ("cjls.exe" if platform.system() == "Windows" else "cjls")
+    cjls_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if platform.system() != "Windows":
+        cjls_bin.chmod(cjls_bin.stat().st_mode | stat.S_IXUSR)
+    cjls_settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp_cjls"),
+        project_data_path=str(tmp_path / "proj_data_cjls"),
+        ls_specific_settings={"cangjie": {"backend": "cjls", "ls_path": str(cjls_bin)}},
+    )
+    ls_cjls = CangjieLanguageServer(cfg, str(repo), cjls_settings)
+    with pytest.raises(SolidLSPException) as cjls_exc:
+        ls_cjls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    assert "cjls" in str(cjls_exc.value)
+    assert "src/geo.cj:4:16" in str(cjls_exc.value)
+
+
+def test_rename_rejects_when_sanitization_leaves_zero_edits_and_allows_valid_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.project import path_to_file_uri
+
+    sdk = tmp_path / "cangjie"
+    exe = _make_fake_sdk(sdk, system=platform.system())
+    repo = (tmp_path / "wen27_sanitize").resolve()
+    (repo / "src").mkdir(parents=True)
+    src_file = repo / "src" / "a.cj"
+    src_file.write_text("package demo\npublic func alpha(): Int64 { return 1 }\n", encoding="utf-8")
+    src_uri = path_to_file_uri(src_file)
+
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(exe)}},
+    )
+    ls = CangjieLanguageServer(cfg, str(repo), settings)
+    ls.is_running = lambda: True  # type: ignore[method-assign]
+    ls.server = MagicMock(_process=None)
+    ls.server.is_running.return_value = True
+    ls.request_definition = lambda *_a, **_kw: []  # type: ignore[method-assign]
+
+    # Mismatched edit ("func" instead of "alpha") gets sanitized away -> must raise instead of returning empty
+    bad_edit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": src_uri, "version": None},
+                "edits": [
+                    {
+                        "range": {"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 11}},
+                        "newText": "beta",
+                    }
+                ],
+            }
+        ]
+    }
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", lambda *_a, **_kw: bad_edit)
+    with pytest.raises(SolidLSPException, match="0"):
+        ls.request_rename_symbol_edit("src/a.cj", 1, 12, "beta")
+
+    # Valid edit passes through untouched
+    good_edit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": src_uri, "version": None},
+                "edits": [
+                    {
+                        "range": {"start": {"line": 1, "character": 12}, "end": {"line": 1, "character": 17}},
+                        "newText": "beta",
+                    }
+                ],
+            }
+        ]
+    }
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", lambda *_a, **_kw: good_edit)
+    assert ls.request_rename_symbol_edit("src/a.cj", 1, 12, "beta") == good_edit
+
+    # Valid resource rename operation also passes through
+    res_op_edit = {"documentChanges": [{"kind": "rename", "oldUri": src_uri, "newUri": src_uri.replace("a.cj", "b.cj")}]}
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", lambda *_a, **_kw: res_op_edit)
+    assert ls.request_rename_symbol_edit("src/a.cj", 1, 12, "beta") == res_op_edit
+
+    # Valid changes-map edit passes through
+    changes_edit = {
+        "changes": {
+            src_uri: [
+                {
+                    "range": {"start": {"line": 1, "character": 12}, "end": {"line": 1, "character": 17}},
+                    "newText": "beta",
+                }
+            ]
+        }
+    }
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", lambda *_a, **_kw: changes_edit)
+    assert ls.request_rename_symbol_edit("src/a.cj", 1, 12, "beta") == changes_edit
+
+
+def test_doctor_reports_rename_empty_edit_and_sync_guidance(tmp_path: Path) -> None:
+    sdk_root = tmp_path / "cangjie"
+    _make_fake_sdk(sdk_root, system=platform.system())
+    env = os.environ.copy()
+    env["CANGJIE_HOME"] = str(sdk_root)
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env["LOCALAPPDATA"] = str(tmp_path)
+    env.pop("CANGJIE_SDK_HOME", None)
+    env.pop("CANGJIE_PATH", None)
+
+    proc = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    warnings = data["warnings"]
+    assert any("documentChanges" in w and "SolidLSPException" in w for w in warnings)
+    assert any("cjpm build" in w for w in warnings)
+
+
+@pytest.mark.integration
+def test_real_lspserver_rename_unresolved_param_type_raises_actionable_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from solidlsp import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID
+    from serena_cangjie.detect import resolve_backend
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+
+    proj = (tmp_path / "wen27_live").resolve()
+    (proj / "src").mkdir(parents=True)
+    (proj / "cjpm.toml").write_text(
+        '[package]\n  cjc-version = "1.2.1"\n  name = "w27"\n  output-type = "static"\n  src-dir = "src"\n  version = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (proj / "src" / "geo.cj").write_text(
+        "package w27\n\npublic class Geometries {\n    public func update(g: MissingType): Unit {}\n}\n",
+        encoding="utf-8",
+    )
+
+    before_pids = _list_lspserver_pids()
+    ls_cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver"}},
+    )
+    ls = SolidLanguageServer.create(ls_cfg, str(proj), timeout=30.0, solidlsp_settings=settings)
+    ls.start()
+    try:
+        with pytest.raises(SolidLSPException) as exc_info:
+            ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+        msg = str(exc_info.value)
+        assert "official LSPServer" in msg
+        assert "update" in msg
+        assert "updateRenamed" in msg
+        assert "documentChanges" in msg
+        assert "0 edits" in msg
+        assert "MissingType" in msg or "error diagnostic" in msg
+    finally:
+        ls.stop()
+
+    leaked = _list_lspserver_pids() - before_pids
+    assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
