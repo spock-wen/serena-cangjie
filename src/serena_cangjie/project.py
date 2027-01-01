@@ -1,0 +1,768 @@
+"""Parse cjpm.toml projects into official LSPServer initializationOptions."""
+
+from __future__ import annotations
+
+import logging
+import os
+import platform
+import re
+import shlex
+import tomllib
+from collections.abc import Iterable, Mapping
+from pathlib import Path, PureWindowsPath
+from typing import Any
+from urllib.parse import quote
+
+log = logging.getLogger("serena_cangjie.project")
+
+_WINDOWS_DRIVE_RE = re.compile(r"^([A-Za-z]):[/\\](.*)$")
+_WINDOWS_DRIVE_ONLY_RE = re.compile(r"^([A-Za-z]):$")
+_GLOB_CHARS_RE = re.compile(r"[*?[\]]")
+_CFG_FLAG_RE = re.compile(r"^--cfg=(.+)$")
+_IDENT_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PKG_DECL_RE = re.compile(
+    r"(?:^|[;\n])[ \t]*(?:(?:public|internal|protected|private)[ \t]+)?(?:macro[ \t]+)?package[ \t]+"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:[ \t]*\.[ \t]*[A-Za-z_][A-Za-z0-9_]*)*)\b"
+)
+_IMPORT_START_RE = re.compile(
+    r"(?:^|[;\n])[ \t]*(?:(?:public|internal|protected|private)[ \t]+)?import[ \t]+"
+)
+_IMPORT_ITEM_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*(?:\s*\.\s*\*)?)"
+    r"(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?"
+)
+
+
+def _is_windows_path(raw: str) -> bool:
+    return bool(
+        _WINDOWS_DRIVE_RE.match(raw)
+        or _WINDOWS_DRIVE_ONLY_RE.match(raw)
+        or raw.startswith("\\\\")
+    )
+
+
+def _normalize_windows_uri(raw: str) -> str:
+    """Convert a Windows drive or UNC path into a canonical LSPServer file:// URI.
+
+    Matches VS Code's vscode-uri convention (lowercase drive letter with ``%3A``)
+    and official LSPServer's ``URI::Parse`` + ``FileStore::NormalizePath``.
+    """
+    normalized = PureWindowsPath(raw.replace("/", "\\")).as_posix()
+    drive_match = _WINDOWS_DRIVE_RE.match(normalized)
+    if drive_match:
+        drive = drive_match.group(1).lower()
+        rest = drive_match.group(2).rstrip("/")
+        if rest:
+            encoded_rest = "/".join(quote(seg, safe="-._~") for seg in rest.split("/") if seg)
+            return f"file:///{drive}%3A/{encoded_rest}"
+        return f"file:///{drive}%3A/"
+
+    drive_only = _WINDOWS_DRIVE_ONLY_RE.match(normalized)
+    if drive_only:
+        return f"file:///{drive_only.group(1).lower()}%3A/"
+
+    if normalized.startswith("//"):
+        parts = [seg for seg in normalized[2:].split("/") if seg]
+        if parts:
+            host = quote(parts[0], safe="-._~")
+            rest = "/".join(quote(seg, safe="-._~") for seg in parts[1:])
+            return f"file://{host}/{rest}" if rest else f"file://{host}/"
+
+    raise ValueError(f"Unsupported Windows path for file URI conversion: {raw!r}")
+
+
+def path_to_file_uri(path: str | Path, *, system: str | None = None) -> str:
+    """Convert a filesystem path into a canonical ``file://`` URI for LSPServer.
+
+    On the host OS, relative paths and symlinks (such as macOS ``/var`` vs
+    ``/private/var``) are resolved with ``Path.resolve(strict=False)`` so keys
+    match ``FileStore::NormalizePath`` (``realpath`` / ``_fullpath``) and
+    SolidLSP's ``rootUri``. Cross-OS Windows paths are formatted with a
+    lowercase drive letter and percent-encoded ``:`` (``file:///c%3A/...``).
+    """
+    raw = str(path)
+    effective_system = platform.system() if system is None else system
+
+    if effective_system == "Windows" or _is_windows_path(raw):
+        if os.name == "nt" and effective_system == "Windows":
+            resolved = str(Path(raw).resolve(strict=False))
+        else:
+            resolved = raw
+        return _normalize_windows_uri(resolved)
+
+    if os.name == "nt":
+        # Formatting a POSIX path string during unit tests on Windows.
+        posix = raw.replace("\\", "/")
+        if not posix.startswith("/"):
+            posix = "/" + posix
+        if len(posix) > 1:
+            posix = posix.rstrip("/") or "/"
+        encoded = "/".join(quote(seg, safe="-._~") for seg in posix.split("/"))
+        return f"file://{encoded}"
+
+    return Path(raw).resolve(strict=False).as_uri()
+
+
+def _resolve_path(base_dir: Path, raw_path: str) -> Path:
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        candidate = base_dir / candidate
+    return candidate.resolve(strict=False)
+
+
+def _load_cjpm_toml(toml_path: Path) -> dict[str, Any] | None:
+    try:
+        text = toml_path.read_text(encoding="utf-8-sig")
+        data = tomllib.loads(text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        log.warning("Failed to read/parse %s: %s", toml_path, exc)
+        return None
+    if not isinstance(data, dict):
+        log.warning("Ignoring non-table TOML root in %s", toml_path)
+        return None
+    return data
+
+
+def _extract_cfg_options(option_str: str | None) -> dict[str, str]:
+    """Extract ``--cfg key=value`` pairs from a cjpm compile-option string."""
+    if not isinstance(option_str, str) or not option_str.strip():
+        return {}
+    try:
+        tokens = shlex.split(option_str, posix=True)
+    except ValueError as exc:
+        log.warning("Ignoring unparseable compile-option %r: %s", option_str, exc)
+        return {}
+
+    result: dict[str, str] = {}
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        raw_pair: str | None = None
+        if tok == "--cfg" and i + 1 < len(tokens):
+            raw_pair = tokens[i + 1]
+            i += 2
+        else:
+            match = _CFG_FLAG_RE.match(tok)
+            if match:
+                raw_pair = match.group(1)
+            i += 1
+        if raw_pair and "=" in raw_pair:
+            key, value = raw_pair.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            if key:
+                result[key] = value
+    return result
+
+
+def _collect_condition_compile_options(*sections: Mapping[str, Any] | None) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for section in sections:
+        if not isinstance(section, Mapping):
+            continue
+        for field in ("compile-option", "override-compile-option"):
+            merged.update(_extract_cfg_options(section.get(field)))
+    return merged
+
+
+def _host_target_matches(triple: str, system: str, machine: str) -> bool:
+    t = triple.lower()
+    os_tokens = {
+        "Darwin": ("darwin", "apple", "macos"),
+        "Linux": ("linux",),
+        "Windows": ("windows", "mingw", "msvc"),
+    }.get(system, (system.lower(),))
+    if not any(tok in t for tok in os_tokens):
+        return False
+
+    arch = machine.lower()
+    if arch in ("arm64", "aarch64"):
+        arch_tokens = ("aarch64", "arm64")
+    elif arch in ("amd64", "x86_64"):
+        arch_tokens = ("x86_64", "amd64")
+    else:
+        arch_tokens = (arch,)
+    return any(tok in t for tok in arch_tokens)
+
+
+def _iter_host_target_tables(
+    data: Mapping[str, Any],
+    *,
+    system: str,
+    machine: str,
+) -> Iterable[Mapping[str, Any]]:
+    targets = data.get("target")
+    if not isinstance(targets, Mapping):
+        return
+    for triple, cfg in targets.items():
+        if isinstance(triple, str) and isinstance(cfg, Mapping) and _host_target_matches(triple, system, machine):
+            yield cfg
+
+
+def _extract_package_requires(
+    module_dir: Path,
+    data: Mapping[str, Any],
+    *,
+    system: str,
+    machine: str,
+) -> dict[str, Any] | None:
+    path_option: list[str] = []
+    seen_paths: set[str] = set()
+    package_option: dict[str, str] = {}
+
+    bin_dep_tables: list[Mapping[str, Any]] = []
+    top_bin = data.get("bin-dependencies")
+    if isinstance(top_bin, Mapping):
+        bin_dep_tables.append(top_bin)
+    for target_cfg in _iter_host_target_tables(data, system=system, machine=machine):
+        target_bin = target_cfg.get("bin-dependencies")
+        if isinstance(target_bin, Mapping):
+            bin_dep_tables.append(target_bin)
+
+    for table in bin_dep_tables:
+        raw_paths = table.get("path-option")
+        if isinstance(raw_paths, list):
+            for entry in raw_paths:
+                if not isinstance(entry, str) or not entry.strip():
+                    continue
+                resolved = _resolve_path(module_dir, entry.strip())
+                if not resolved.is_dir():
+                    log.warning("Skipping missing bin-dependencies path-option directory: %s", resolved)
+                    continue
+                uri = path_to_file_uri(resolved, system=system)
+                if uri not in seen_paths:
+                    seen_paths.add(uri)
+                    path_option.append(uri)
+
+        raw_pkgs = table.get("package-option")
+        if isinstance(raw_pkgs, Mapping):
+            for pkg_name, cjo_raw in raw_pkgs.items():
+                if not isinstance(pkg_name, str) or not isinstance(cjo_raw, str) or not cjo_raw.strip():
+                    continue
+                resolved = _resolve_path(module_dir, cjo_raw.strip())
+                if not resolved.is_file():
+                    log.warning(
+                        "Skipping missing bin-dependencies package-option file for '%s': %s",
+                        pkg_name,
+                        resolved,
+                    )
+                    continue
+                package_option[pkg_name] = path_to_file_uri(resolved, system=system)
+
+    result: dict[str, Any] = {}
+    if path_option:
+        result["path_option"] = path_option
+    if package_option:
+        result["package_option"] = package_option
+    return result or None
+
+
+def _get_combined_map(data: Mapping[str, Any]) -> Mapping[str, Any]:
+    profile = data.get("profile")
+    if not isinstance(profile, Mapping):
+        return {}
+    build = profile.get("build")
+    if not isinstance(build, Mapping):
+        return {}
+    combined = build.get("combined")
+    return combined if isinstance(combined, Mapping) else {}
+
+
+def _resolve_target_lib(
+    project_root: Path,
+    package_section: Mapping[str, Any] | None,
+    workspace_section: Mapping[str, Any] | None,
+) -> str | None:
+    target_dir = ""
+    if isinstance(package_section, Mapping) and isinstance(package_section.get("target-dir"), str):
+        target_dir = package_section["target-dir"].strip()
+    if not target_dir and isinstance(workspace_section, Mapping) and isinstance(workspace_section.get("target-dir"), str):
+        target_dir = workspace_section["target-dir"].strip()
+    if not target_dir:
+        target_dir = "target"
+
+    target_base = _resolve_path(project_root, target_dir)
+    for profile_dir in ("release", "debug"):
+        candidate = target_base / profile_dir
+        if candidate.is_dir():
+            return str(candidate)
+    return None
+
+
+def _collect_raw_deps(
+    data: Mapping[str, Any],
+    *,
+    system: str,
+    machine: str,
+) -> list[tuple[str, Any, bool]]:
+    entries: list[tuple[str, Any, bool]] = []
+    sources: list[Mapping[str, Any]] = [data]
+    sources.extend(_iter_host_target_tables(data, system=system, machine=machine))
+    for source in sources:
+        for table_name, is_script in (
+            ("dependencies", False),
+            ("test-dependencies", False),
+            ("script-dependencies", True),
+        ):
+            table = source.get(table_name)
+            if isinstance(table, Mapping):
+                for dep_key, dep_spec in table.items():
+                    if isinstance(dep_key, str):
+                        entries.append((dep_key, dep_spec, is_script))
+    return entries
+
+
+def _expand_workspace_members(root: Path, workspace_section: Mapping[str, Any]) -> list[Path]:
+    raw_members = workspace_section.get("members")
+    if not isinstance(raw_members, list):
+        return []
+
+    members: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        resolved = path.resolve(strict=False)
+        if resolved not in seen:
+            seen.add(resolved)
+            members.append(resolved)
+
+    for pattern in raw_members:
+        if not isinstance(pattern, str) or not pattern.strip():
+            continue
+        pat = pattern.strip()
+        if _GLOB_CHARS_RE.search(pat):
+            for match in sorted(root.glob(pat)):
+                if match.is_dir() and (match / "cjpm.toml").is_file():
+                    _add(match)
+        else:
+            candidate = _resolve_path(root, pat)
+            if not candidate.is_dir():
+                log.warning("Skipping missing workspace member directory: %s", candidate)
+                continue
+            if not (candidate / "cjpm.toml").is_file():
+                log.warning("Skipping workspace member without cjpm.toml: %s", candidate)
+                continue
+            _add(candidate)
+    return members
+
+
+class _ProjectBuilder:
+    def __init__(self, *, system: str, machine: str) -> None:
+        self.system = system
+        self.machine = machine
+        self.modules: dict[str, dict[str, Any]] = {}
+        self.visited: set[Path] = set()
+        self.dir_to_name: dict[Path, str] = {}
+        self.data_cache: dict[Path, dict[str, Any] | None] = {}
+
+    def load_manifest(self, module_dir: Path) -> dict[str, Any] | None:
+        canon = module_dir.resolve(strict=False)
+        if canon not in self.data_cache:
+            manifest = canon / "cjpm.toml"
+            self.data_cache[canon] = _load_cjpm_toml(manifest) if manifest.is_file() else None
+        return self.data_cache[canon]
+
+    def register_module(
+        self,
+        module_dir: Path,
+        data: Mapping[str, Any],
+        *,
+        inherited_deps: list[tuple[str, Any, bool]] | None = None,
+        workspace_member_map: Mapping[str, Path] | None = None,
+        workspace_combined: Mapping[str, Any] | None = None,
+        workspace_root: Path | None = None,
+    ) -> str | None:
+        canon_dir = module_dir.resolve(strict=False)
+        if canon_dir in self.visited:
+            return self.dir_to_name.get(canon_dir)
+
+        pkg = data.get("package")
+        if not isinstance(pkg, Mapping):
+            log.warning("Missing [package] table in %s", canon_dir / "cjpm.toml")
+            return None
+        raw_name = pkg.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            log.warning("Missing or empty package.name in %s", canon_dir / "cjpm.toml")
+            return None
+
+        name = raw_name.strip()
+        # Mark visited before recursing into dependencies so cycles terminate cleanly
+        # while still recording both edges in `requires`.
+        self.visited.add(canon_dir)
+        self.dir_to_name[canon_dir] = name
+
+        raw_src = pkg.get("src-dir")
+        src_dir = raw_src.strip() if isinstance(raw_src, str) and raw_src.strip() else "src"
+        src_path = _resolve_path(canon_dir, src_dir)
+
+        combined_map = _get_combined_map(data)
+        combined = bool(combined_map.get(name)) or (
+            bool(workspace_combined.get(name)) if isinstance(workspace_combined, Mapping) else False
+        )
+
+        requires: dict[str, dict[str, Any]] = {}
+        dep_items: list[tuple[Path, str, Any, bool]] = []
+        if inherited_deps and workspace_root is not None:
+            for dep_key, dep_spec, is_script in inherited_deps:
+                dep_items.append((workspace_root, dep_key, dep_spec, is_script))
+        for dep_key, dep_spec, is_script in _collect_raw_deps(data, system=self.system, machine=self.machine):
+            dep_items.append((canon_dir, dep_key, dep_spec, is_script))
+
+        for dep_base, dep_key, dep_spec, is_script in dep_items:
+            dep_dir: Path | None = None
+            if isinstance(dep_spec, Mapping):
+                raw_dep_path = dep_spec.get("path")
+                if isinstance(raw_dep_path, str) and raw_dep_path.strip():
+                    dep_dir = _resolve_path(dep_base, raw_dep_path.strip())
+                elif (
+                    "git" not in dep_spec
+                    and workspace_member_map
+                    and dep_key in workspace_member_map
+                ):
+                    dep_dir = workspace_member_map[dep_key]
+            elif workspace_member_map and dep_key in workspace_member_map:
+                dep_dir = workspace_member_map[dep_key]
+
+            if dep_dir is None:
+                continue
+            if dep_dir == canon_dir:
+                continue
+            if not dep_dir.is_dir():
+                log.warning("Skipping missing local path dependency '%s': %s", dep_key, dep_dir)
+                continue
+
+            dep_data = self.load_manifest(dep_dir)
+            if dep_data is None:
+                log.warning("Skipping local path dependency '%s' without valid cjpm.toml: %s", dep_key, dep_dir)
+                continue
+
+            dep_name = self.register_module(
+                dep_dir,
+                dep_data,
+                workspace_member_map=workspace_member_map,
+                workspace_combined=workspace_combined,
+            )
+            if not dep_name:
+                continue
+
+            req_entry: dict[str, Any] = {"path": path_to_file_uri(dep_dir, system=self.system)}
+            if is_script:
+                req_entry["isScriptDependence"] = True
+            requires[dep_name] = req_entry
+
+        entry: dict[str, Any] = {
+            "name": name,
+            "src_path": path_to_file_uri(src_path, system=self.system),
+            "combined": combined,
+            "requires": requires,
+        }
+        pkg_requires = _extract_package_requires(canon_dir, data, system=self.system, machine=self.machine)
+        if pkg_requires:
+            entry["package_requires"] = pkg_requires
+
+        self.modules[path_to_file_uri(canon_dir, system=self.system)] = entry
+        return name
+
+
+def build_project_init_options(
+    project_root: str | Path | None,
+    *,
+    warn_missing: bool = True,
+    system: str | None = None,
+    machine: str | None = None,
+) -> dict[str, Any]:
+    """Build official LSPServer initializationOptions derived from ``cjpm.toml``.
+
+    Returns an empty dict (with a warning) if ``cjpm.toml`` is missing or invalid.
+    """
+    if not project_root:
+        return {}
+
+    root = Path(project_root).resolve(strict=False)
+    manifest = root / "cjpm.toml"
+    if not manifest.is_file():
+        if warn_missing:
+            log.warning(
+                "No cjpm.toml found in %s; LSPServer will fall back to default root package naming "
+                "(cross-package navigation/references/rename may miss symbols).",
+                root,
+            )
+        return {}
+
+    data = _load_cjpm_toml(manifest)
+    if data is None:
+        return {}
+
+    effective_system = platform.system() if system is None else system
+    effective_machine = platform.machine() if machine is None else machine
+
+    builder = _ProjectBuilder(system=effective_system, machine=effective_machine)
+    builder.data_cache[root] = data
+
+    workspace_section = data.get("workspace") if isinstance(data.get("workspace"), Mapping) else None
+    package_section = data.get("package") if isinstance(data.get("package"), Mapping) else None
+
+    if workspace_section is not None:
+        member_dirs = _expand_workspace_members(root, workspace_section)
+        member_manifests: list[tuple[Path, dict[str, Any]]] = []
+        workspace_member_map: dict[str, Path] = {}
+
+        if package_section is not None:
+            root_name = package_section.get("name")
+            if isinstance(root_name, str) and root_name.strip():
+                workspace_member_map[root_name.strip()] = root
+        for member_dir in member_dirs:
+            member_data = builder.load_manifest(member_dir)
+            if member_data is None:
+                continue
+            member_manifests.append((member_dir, member_data))
+            member_pkg = member_data.get("package")
+            if isinstance(member_pkg, Mapping) and isinstance(member_pkg.get("name"), str):
+                stripped = member_pkg["name"].strip()
+                if stripped:
+                    workspace_member_map[stripped] = member_dir
+
+        inherited_deps = _collect_raw_deps(data, system=effective_system, machine=effective_machine)
+        workspace_combined = _get_combined_map(data)
+
+        if package_section is not None:
+            builder.register_module(
+                root,
+                data,
+                workspace_member_map=workspace_member_map,
+                workspace_combined=workspace_combined,
+            )
+        for member_dir, member_data in member_manifests:
+            builder.register_module(
+                member_dir,
+                member_data,
+                inherited_deps=inherited_deps,
+                workspace_member_map=workspace_member_map,
+                workspace_combined=workspace_combined,
+                workspace_root=root,
+            )
+    elif package_section is not None:
+        builder.register_module(root, data)
+    else:
+        log.warning("Neither [package] nor [workspace] found in %s", manifest)
+        return {}
+
+    opts: dict[str, Any] = {}
+    if builder.modules:
+        opts["multiModuleOption"] = builder.modules
+
+    target_lib = _resolve_target_lib(root, package_section, workspace_section)
+    if target_lib is not None:
+        opts["targetLib"] = target_lib
+
+    cond_opts = _collect_condition_compile_options(workspace_section, package_section)
+    if cond_opts:
+        opts["conditionCompileOption"] = cond_opts
+
+    return opts
+
+
+def build_multi_module_option(
+    project_root: str | Path,
+    *,
+    system: str | None = None,
+    machine: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Convenience wrapper returning only the generated ``multiModuleOption`` dict."""
+    opts = build_project_init_options(project_root, system=system, machine=machine)
+    mm = opts.get("multiModuleOption")
+    return mm if isinstance(mm, dict) else {}
+
+
+def _mask_comments_and_strings(source: str) -> str:
+    """Replace comments and string/char literal contents with spaces, preserving offsets and newlines."""
+    chars = list(source)
+    n = len(chars)
+    i = 0
+    while i < n:
+        ch = chars[i]
+        nxt = chars[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            chars[i] = " "
+            chars[i + 1] = " "
+            i += 2
+            while i < n and chars[i] != "\n":
+                chars[i] = " "
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            chars[i] = " "
+            chars[i + 1] = " "
+            i += 2
+            while i < n and depth > 0:
+                if chars[i] == "/" and i + 1 < n and chars[i + 1] == "*":
+                    depth += 1
+                    chars[i] = " "
+                    chars[i + 1] = " "
+                    i += 2
+                elif chars[i] == "*" and i + 1 < n and chars[i + 1] == "/":
+                    depth -= 1
+                    chars[i] = " "
+                    chars[i + 1] = " "
+                    i += 2
+                else:
+                    if chars[i] != "\n":
+                        chars[i] = " "
+                    i += 1
+            continue
+        if ch in ('"', "'"):
+            quote_ch = ch
+            triple = quote_ch == '"' and source[i : i + 3] == '"""'
+            if triple:
+                chars[i] = chars[i + 1] = chars[i + 2] = " "
+                i += 3
+                while i < n:
+                    if chars[i] == "\\" and i + 1 < n:
+                        chars[i] = " "
+                        if chars[i + 1] != "\n":
+                            chars[i + 1] = " "
+                        i += 2
+                    elif source[i : i + 3] == '"""':
+                        chars[i] = chars[i + 1] = chars[i + 2] = " "
+                        i += 3
+                        break
+                    else:
+                        if chars[i] != "\n":
+                            chars[i] = " "
+                        i += 1
+            else:
+                chars[i] = " "
+                i += 1
+                while i < n:
+                    if chars[i] == "\\" and i + 1 < n:
+                        chars[i] = " "
+                        if chars[i + 1] != "\n":
+                            chars[i + 1] = " "
+                        i += 2
+                    elif chars[i] == quote_ch:
+                        chars[i] = " "
+                        i += 1
+                        break
+                    else:
+                        if chars[i] != "\n":
+                            chars[i] = " "
+                        i += 1
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def _normalize_newlines(source: str) -> str:
+    return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _offset_to_line_u16_col(lines: list[str], line_starts: list[int], offset: int) -> tuple[int, int]:
+    lo, hi = 0, len(line_starts) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if line_starts[mid] <= offset:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    line_idx = max(0, hi)
+    char_col = offset - line_starts[line_idx]
+    u16_col = len(lines[line_idx][:char_col].encode("utf-16-le")) // 2
+    return line_idx, u16_col
+
+
+def parse_package_declaration(source: str) -> str | None:
+    """Return the declared Cangjie package name (e.g. ``demo.model``), ignoring comments/strings."""
+    masked = _mask_comments_and_strings(_normalize_newlines(source))
+    match = _PKG_DECL_RE.search(masked)
+    if not match:
+        return None
+    parts = [part.strip() for part in match.group(1).split(".") if part.strip()]
+    return ".".join(parts) if parts else None
+
+
+def find_explicit_import_symbol_spans(
+    source: str,
+    target_package: str,
+    symbol_name: str,
+) -> list[tuple[int, int, int]]:
+    """Find ``(line, start_u16_col, end_u16_col)`` spans of explicit imports of ``target_package.symbol_name``.
+
+    Handles single imports, ``as Alias`` imports, ``public``/``internal``/``protected``
+    re-exports, and brace multi-imports (including nested prefixes), while skipping
+    wildcards (``import pkg.*``), comments, and string literals.
+    """
+    if not target_package or not symbol_name or not _IDENT_PART_RE.match(symbol_name):
+        return []
+    if symbol_name not in source or "import" not in source:
+        return []
+
+    norm = _normalize_newlines(source)
+    masked = _mask_comments_and_strings(norm)
+    lines = norm.split("\n")
+    line_starts: list[int] = []
+    pos = 0
+    for line in lines:
+        line_starts.append(pos)
+        pos += len(line) + 1
+
+    spans: list[tuple[int, int, int]] = []
+    n = len(masked)
+
+    for start_match in _IMPORT_START_RE.finditer(masked):
+        idx = start_match.end()
+        while idx < n and masked[idx] in " \t":
+            idx += 1
+        brace_pos = masked.find("{", idx)
+        nl_pos = masked.find("\n", idx)
+        semi_pos = masked.find(";", idx)
+        end_candidates = [p for p in (nl_pos, semi_pos) if p != -1]
+        stmt_end = min(end_candidates) if end_candidates else n
+
+        candidates: list[tuple[str, str, int, int]] = []
+        if brace_pos != -1 and brace_pos < stmt_end:
+            prefix_raw = masked[idx:brace_pos].strip()
+            close_pos = masked.find("}", brace_pos + 1)
+            if close_pos == -1:
+                continue
+            prefix = ".".join(seg.strip() for seg in prefix_raw.rstrip(".").split(".") if seg.strip())
+            body = masked[brace_pos + 1 : close_pos]
+            body_offset = brace_pos + 1
+            for item_match in _IMPORT_ITEM_RE.finditer(body):
+                path_raw = item_match.group(1)
+                if path_raw.rstrip().endswith("*"):
+                    continue
+                segs = [seg.strip() for seg in path_raw.split(".") if seg.strip()]
+                if not segs:
+                    continue
+                full_segs = ([*prefix.split("."), *segs] if prefix else segs)
+                if len(full_segs) < 2:
+                    continue
+                ident_end = body_offset + item_match.end(1)
+                ident_start = ident_end - len(segs[-1])
+                candidates.append((".".join(full_segs[:-1]), segs[-1], ident_start, ident_end))
+        else:
+            stmt = masked[idx:stmt_end]
+            item_match = _IMPORT_ITEM_RE.match(stmt)
+            if not item_match:
+                continue
+            path_raw = item_match.group(1)
+            if path_raw.rstrip().endswith("*"):
+                continue
+            segs = [seg.strip() for seg in path_raw.split(".") if seg.strip()]
+            if len(segs) < 2:
+                continue
+            ident_end = idx + item_match.end(1)
+            ident_start = ident_end - len(segs[-1])
+            candidates.append((".".join(segs[:-1]), segs[-1], ident_start, ident_end))
+
+        for pkg, ident, ident_start, ident_end in candidates:
+            if pkg == target_package and ident == symbol_name:
+                line_idx, start_u16 = _offset_to_line_u16_col(lines, line_starts, ident_start)
+                end_line_idx, end_u16 = _offset_to_line_u16_col(lines, line_starts, ident_end)
+                if line_idx == end_line_idx:
+                    spans.append((line_idx, start_u16, end_u16))
+
+    return spans

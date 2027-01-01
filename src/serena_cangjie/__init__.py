@@ -98,6 +98,26 @@ class CangjieLanguageServer(SolidLanguageServer):
     def _start_server(self) -> None:
         self._backend.start_server()
 
+    @override
+    def request_references(self, relative_file_path: str, line: int, column: int) -> list[Any]:
+        refs = super().request_references(relative_file_path, line, column)
+        if self._backend.kind == "lspserver":
+            return self._backend.augment_references(relative_file_path, line, column, refs)  # type: ignore[union-attr]
+        return refs
+
+    @override
+    def request_rename_symbol_edit(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        new_name: str,
+    ) -> Any:
+        edit = super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
+        if self._backend.kind == "lspserver":
+            return self._backend.augment_rename_edit(relative_file_path, line, column, new_name, edit)  # type: ignore[union-attr]
+        return edit
+
 
 CANGJIE_LS_ID = ExternalLanguageServerId(
     key="cangjie",

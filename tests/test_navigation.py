@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -380,8 +381,26 @@ def test_cjls_progress_wait_and_binary_source_roots_and_timeout_alignment() -> N
     assert elapsed < 2.0
 
 
+def _list_lspserver_pids() -> set[int]:
+    if os.name == "nt":
+        return set()
+    proc = subprocess.run(["pgrep", "-x", "LSPServer"], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return set()
+    return {int(line.strip()) for line in proc.stdout.splitlines() if line.strip().isdigit()}
+
+
+def _find_occurrences(path: Path, word: str) -> list[tuple[int, int]]:
+    pattern = re.compile(rf"\b{re.escape(word)}\b")
+    hits: list[tuple[int, int]] = []
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+        for match in pattern.finditer(line):
+            hits.append((lineno, match.start()))
+    return hits
+
+
 @pytest.mark.integration
-def test_real_lspserver_navigation_smoke(tmp_path: Path) -> None:
+def test_real_lspserver_navigation_smoke(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from serena.config.serena_config import ProjectConfig, SerenaConfig
     from solidlsp import SolidLanguageServer
     from solidlsp.ls_config import LanguageServerConfig
@@ -389,13 +408,16 @@ def test_real_lspserver_navigation_smoke(tmp_path: Path) -> None:
 
     from serena_cangjie.detect import resolve_backend
 
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
     try:
         resolved = resolve_backend(backend="lspserver")
     except FileNotFoundError:
         pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
 
-    proj = tmp_path.resolve()
-    (proj / "src").mkdir()
+    proj = (tmp_path / "smoke_proj").resolve()
+    (proj / "src").mkdir(parents=True)
     (proj / "cjpm.toml").write_text(
         """[dependencies]
 
@@ -415,7 +437,7 @@ def test_real_lspserver_navigation_smoke(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (proj / "src" / "helper.cj").write_text(
-        """package default
+        """package smoke
 
 public func greet(name: String): String {
     return "Hello, " + name
@@ -430,7 +452,7 @@ public class Greeter {
         encoding="utf-8",
     )
     (proj / "src" / "main.cj").write_text(
-        """package default
+        """package smoke
 
 main(): Int64 {
     let g = Greeter()
@@ -442,6 +464,7 @@ main(): Int64 {
         encoding="utf-8",
     )
 
+    before_pids = _list_lspserver_pids()
     serena_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False)
     proj_cfg = ProjectConfig.autogenerate(proj, serena_cfg, save_to_disk=False, interactive=False)
     assert [ls_id.get_key() for ls_id in proj_cfg.language_servers] == ["cangjie"]
@@ -477,3 +500,261 @@ main(): Int64 {
         assert any(p.endswith("src/main.cj") for p in ref_files), f"Expected main.cj in {ref_files}"
     finally:
         ls.stop()
+
+    leaked = _list_lspserver_pids() - before_pids
+    assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
+
+
+@pytest.mark.integration
+def test_real_lspserver_multi_package_nav_refs_and_rename(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from serena.code_editor import LanguageServerCodeEditor
+    from serena.config.serena_config import ProjectConfig, SerenaConfig
+    from serena.project import Project
+    from serena.symbol import LanguageServerSymbolRetriever
+    from solidlsp import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolved = resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    assert resolved.sdk_root is not None
+
+    proj = (tmp_path / "multipkg_demo").resolve()
+    for rel in ("src", "src/model", "src/service", "src/cli"):
+        (proj / rel).mkdir(parents=True)
+
+    (proj / "cjpm.toml").write_text(
+        """[dependencies]
+
+[package]
+  cjc-version = "1.2.1"
+  compile-option = ""
+  description = "serena-cangjie multi-package integration test"
+  link-option = ""
+  name = "demo"
+  output-type = "executable"
+  override-compile-option = ""
+  src-dir = "src"
+  target-dir = ""
+  version = "0.1.0"
+  package-configuration = {}
+""",
+        encoding="utf-8",
+    )
+    model_file = proj / "src" / "model" / "waypoint.cj"
+    model_file.write_text(
+        """package demo.model
+
+public class Waypoint {
+    public let name: String
+    public let lat: Float64
+    public let lon: Float64
+
+    public init(name: String, lat: Float64, lon: Float64) {
+        this.name = name
+        this.lat = lat
+        this.lon = lon
+    }
+
+    public func label(): String {
+        return name
+    }
+}
+
+public func makeOrigin(): Waypoint {
+    return Waypoint("origin", 0.0, 0.0)
+}
+""",
+        encoding="utf-8",
+    )
+    service_file = proj / "src" / "service" / "router.cj"
+    service_file.write_text(
+        """package demo.service
+
+import demo.model.*
+
+public class RoutePlanner {
+    public func buildStops(start: Waypoint): Array<Waypoint> {
+        let mid = Waypoint("mid", 1.0, 2.0)
+        return [start, mid, makeOrigin()]
+    }
+
+    public func describe(stop: Waypoint): String {
+        return stop.label()
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    cli_file = proj / "src" / "cli" / "runner.cj"
+    cli_file.write_text(
+        """package demo.cli
+
+import demo.model.Waypoint
+import demo.service.RoutePlanner
+
+public func runDemo(seed: Waypoint): Int64 {
+    let planner = RoutePlanner()
+    let stops: Array<Waypoint> = planner.buildStops(seed)
+    let extra = Waypoint("end", 3.0, 4.0)
+    println(planner.describe(extra))
+    return stops.size
+}
+""",
+        encoding="utf-8",
+    )
+    main_file = proj / "src" / "main.cj"
+    main_file.write_text(
+        """package demo
+
+import demo.model.*
+import demo.cli.runDemo
+
+main(): Int64 {
+    let home = Waypoint("home", 0.0, 0.0)
+    let count = runDemo(home)
+    println(count)
+    return 0
+}
+""",
+        encoding="utf-8",
+    )
+
+    source_files = {
+        "src/model/waypoint.cj": model_file,
+        "src/service/router.cj": service_file,
+        "src/cli/runner.cj": cli_file,
+        "src/main.cj": main_file,
+    }
+    expected_occurrences = {rel: _find_occurrences(p, "Waypoint") for rel, p in source_files.items()}
+    total_expected = sum(len(v) for v in expected_occurrences.values())
+    assert total_expected >= 11, f"Unexpected fixture counts: {expected_occurrences}"
+
+    # Verify project compiles cleanly with cjpm build before running LSP assertions.
+    cjpm_env = build_lspserver_env(resolved.sdk_root, os.environ)
+    build_before = subprocess.run(
+        ["cjpm", "build"],
+        cwd=proj,
+        env=cjpm_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_before.returncode == 0, f"cjpm build failed:\nstdout={build_before.stdout}\nstderr={build_before.stderr}"
+
+    before_pids = _list_lspserver_pids()
+    serena_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    proj_cfg = ProjectConfig.autogenerate(proj, serena_cfg, save_to_disk=False, interactive=False)
+    assert [ls_id.get_key() for ls_id in proj_cfg.language_servers] == ["cangjie"]
+
+    def_line, def_col = expected_occurrences["src/model/waypoint.cj"][0]
+    cli_use_line, cli_use_col = expected_occurrences["src/cli/runner.cj"][1]
+    svc_use_line, svc_use_col = expected_occurrences["src/service/router.cj"][0]
+
+    # Phase 1: SolidLanguageServer direct verification (no sleep, no pre-opening all files).
+    ls_cfg = LanguageServerConfig(ls_id=proj_cfg.language_servers[0], is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver"}},
+    )
+    ls = SolidLanguageServer.create(ls_cfg, str(proj), timeout=60.0, solidlsp_settings=settings)
+    ls.start()
+    try:
+        # 1. Cross-package definition from demo.cli and demo.service -> demo.model
+        for rel, line, col in (
+            ("src/cli/runner.cj", cli_use_line, cli_use_col),
+            ("src/service/router.cj", svc_use_line, svc_use_col),
+        ):
+            defs = ls.request_definition(rel, line, col)
+            assert defs, f"Expected cross-package definition from {rel}:{line}:{col}"
+            assert defs[0]["relativePath"].replace(os.sep, "/") == "src/model/waypoint.cj"
+            assert defs[0]["range"]["start"]["line"] == def_line
+
+        # 2. Cross-package references from demo.model -> hit every non-declaration occurrence
+        # (including explicit `import demo.model.Waypoint`) across all 4 files.
+        # SolidLSP sends includeDeclaration=False, so the class declaration itself is excluded.
+        refs = ls.request_references("src/model/waypoint.cj", def_line, def_col)
+        ref_positions = {
+            (
+                r["relativePath"].replace(os.sep, "/"),
+                r["range"]["start"]["line"],
+                r["range"]["start"]["character"],
+            )
+            for r in refs
+        }
+        expected_positions = {
+            (rel, line, col)
+            for rel, coords in expected_occurrences.items()
+            for line, col in coords
+            if (rel, line, col) != ("src/model/waypoint.cj", def_line, def_col)
+        }
+        missing_refs = expected_positions - ref_positions
+        assert not missing_refs, (
+            f"Cross-package references missed {len(missing_refs)}/{len(expected_positions)} "
+            f"positions: {sorted(missing_refs)}; got={sorted(ref_positions)}"
+        )
+
+        # 3. Cross-package request_rename_symbol_edit covers all 4 files & every occurrence
+        edit = ls.request_rename_symbol_edit("src/model/waypoint.cj", def_line, def_col, "RoutePoint")
+        assert edit is not None and edit.get("documentChanges"), f"Unexpected rename edit: {edit}"
+        edited_files: dict[str, int] = {}
+        for doc_change in edit["documentChanges"]:
+            uri = doc_change["textDocument"]["uri"]
+            rel_match = next((rel for rel in source_files if uri.endswith("/" + rel)), None)
+            assert rel_match is not None, f"Unexpected URI in rename edit: {uri}"
+            edited_files[rel_match] = edited_files.get(rel_match, 0) + len(doc_change["edits"])
+        assert set(edited_files.keys()) == set(source_files.keys()), f"Rename missed files: {edited_files}"
+        total_edits = sum(edited_files.values())
+        assert total_edits == total_expected, (
+            f"Expected {total_expected} rename edits across 4 files, got {total_edits}: {edited_files}"
+        )
+    finally:
+        ls.stop()
+
+    leaked_phase1 = _list_lspserver_pids() - before_pids
+    assert not leaked_phase1, f"Orphan LSPServer processes leaked after phase 1: {sorted(leaked_phase1)}"
+
+    # Phase 2: End-to-end Serena LanguageServerCodeEditor.rename_symbol
+    before_pids_phase2 = _list_lspserver_pids()
+    project = Project(project_root=str(proj), project_config=proj_cfg, serena_config=serena_cfg)
+    project.create_language_server_manager()
+    try:
+        retriever = LanguageServerSymbolRetriever(project)
+        editor = LanguageServerCodeEditor(retriever)
+        msg = editor.rename_symbol("Waypoint", "src/model/waypoint.cj", "RoutePoint")
+        assert "RoutePoint" in msg
+    finally:
+        project.shutdown()
+
+    leaked_phase2 = _list_lspserver_pids() - before_pids_phase2
+    assert not leaked_phase2, f"Orphan LSPServer processes leaked after phase 2: {sorted(leaked_phase2)}"
+
+    for rel, path in source_files.items():
+        remaining_old = _find_occurrences(path, "Waypoint")
+        assert not remaining_old, f"Leftover 'Waypoint' in {rel}: {remaining_old}"
+        new_hits = _find_occurrences(path, "RoutePoint")
+        assert len(new_hits) == len(expected_occurrences[rel]), (
+            f"Expected {len(expected_occurrences[rel])} 'RoutePoint' in {rel}, got {len(new_hits)}: {new_hits}"
+        )
+
+    build_after = subprocess.run(
+        ["cjpm", "build"],
+        cwd=proj,
+        env=cjpm_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert build_after.returncode == 0, (
+        f"cjpm build failed after rename:\nstdout={build_after.stdout}\nstderr={build_after.stderr}"
+    )
