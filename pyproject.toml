@@ -30,6 +30,7 @@ dependencies = [
 Homepage = "https://github.com/spock-wen/serena-cangjie"
 Repository = "https://github.com/spock-wen/serena-cangjie"
 Issues = "https://github.com/spock-wen/serena-cangjie/issues"
+Changelog = "https://github.com/spock-wen/serena-cangjie/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [

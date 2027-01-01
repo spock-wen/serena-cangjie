@@ -6,16 +6,19 @@ Installs alongside `serena-agent>=2.1.0,<3` and auto-registers `cangjie` through
 
 ## Quickstart (1-Command Install + Self-Check)
 
-> **Availability note:** Installation from GitHub is available now. **PyPI is not published yet** (pending release gates).
+> **Availability note:** `v0.1.0` is distributed via [GitHub Releases](https://github.com/spock-wen/serena-cangjie/releases) and GitHub `git+https`. **Not yet published to PyPI.**
 
-Install `serena-cangjie` together with `serena-agent`:
+Install `serena-cangjie` together with `serena-agent` by pinning `@v0.1.0` (or downloading the wheel from [GitHub Releases](https://github.com/spock-wen/serena-cangjie/releases)):
 
 ```bash
-# Recommended with uv
-uv tool install --with "git+https://github.com/spock-wen/serena-cangjie.git" serena-agent
+# Recommended with uv (pinned to v0.1.0)
+uv tool install --with "git+https://github.com/spock-wen/serena-cangjie.git@v0.1.0" serena-agent
 
-# Or with pip
-pip install "git+https://github.com/spock-wen/serena-cangjie.git"
+# Or with pip (pinned to v0.1.0)
+pip install "git+https://github.com/spock-wen/serena-cangjie.git@v0.1.0"
+
+# Or from a wheel downloaded from GitHub Releases
+pip install ./serena_cangjie-0.1.0-py3-none-any.whl
 ```
 
 Run a one-command self-check (including `cjpm.toml` module discovery on a real repository):
@@ -28,8 +31,10 @@ serena-cangjie doctor --project /path/to/your-cangjie-repo
 
 ## License & Dependency Notice
 
-- **`serena-cangjie` itself is licensed under MIT** (it only references `solidlsp` interfaces).
-- Its runtime dependency **`serena-agent` is licensed under `GPL-3.0-or-later`**. Review GPL-3.0 obligations before redistributing a combined environment or bundle.
+- **`serena-cangjie` source code and standalone wheel/sdist artifacts are licensed under the [MIT License](LICENSE)** (GPL-3.0 compatible; it only references `solidlsp` interfaces).
+- Its runtime dependency **`serena-agent>=2.1.0,<3`** (verified with `2.1.0`) is licensed under **`GPL-3.0-or-later`**, and **`overrides`** is licensed under **Apache-2.0**.
+- `serena-cangjie` does **not** bundle or embed `serena-agent`, the official Cangjie SDK (`LSPServer`), or `cjls`.
+- If you combine, package, or redistribute `serena-cangjie` together with `serena-agent` as a combined work or bundle, the combined artifact must comply with **`GPL-3.0-or-later`** terms.
 
 ## Security Warning (Untrusted Repositories)
 
@@ -90,13 +95,13 @@ On macOS, SolidLSP launches subprocesses via `/bin/sh -c` (`shell=True`), which 
 
 ## Platform & Backend Verification Matrix (Verified on Real Machines)
 
-Verified in **WEN-23** against adapter commit `3d3f26d6` (using official SHA256-verified SDK `1.0.6`, desktop SDK `1.2.1`, and `ide4cj/cjls v0.6.0` release binaries), plus post-fix **D1** live re-verification on macOS arm64 SDK `1.0.6` and `sdk-ohos-1.2.1`:
+Verified in **WEN-23** against adapter commit `3d3f26d6` (using official SHA256-verified SDK `1.0.6`, desktop SDK `1.2.1`, and `ide4cj/cjls v0.6.0` release binaries), plus post-fix **D1** live re-verification on **`44a16fd9`** across **all three platforms** (macOS arm64, Linux x64 Ubuntu 20.04, and Windows 11 x64) with official SHA256-verified SDK `1.0.6` (and macOS `sdk-ohos-1.2.1` regression):
 
 | Platform | SDK 1.2.1 (desktop) + `LSPServer` | `cjls v0.6.0` | SDK 1.0.6 LTS + `LSPServer` | `auto` & Fail-Closed |
 | --- | --- | --- | --- | --- |
-| macOS arm64 (`27.3`, Py 3.13) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`; `sdk-ohos-1.2.1` also Pass) | Pass (single & multi-pkg `refs 8/8`; `#466` SIGSEGV not reproduced) | **Pre-fix (WEN-23):** multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). **Post-fix (since `c2021069`):** Pass (single/alias/overload/multi-subdir & `WEN-23` 9-occ fixture: `refs 8/8`, `rename 9/9`, build `0/0`; 12-occ fixture: `refs 11/11`, `rename 12/12`, build `0/0`) | Pass (trusted→`LSPServer`, untrusted+`cjls`→`cjls` w/ `macroExpansion=false`, untrusted-only→fail-closed) |
-| Linux x64 (Ubuntu 20.04 / glibc 2.31, Py 3.12) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`) | **D2:** native launch fails (`GLIBC_2.32/2.34/2.38 not found`); Pass with glibc 2.39 loader shim (single & multi-pkg `refs 8/8`) | **Pre-fix (WEN-23):** single Pass, multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). Post-fix not yet re-run on Linux | Pass (untrusted+`cjls` selects `cjls` w/ `macroExpansion=false`; native exec blocked by D2 on glibc < 2.38) |
-| Windows 11 x64 (`NT 10.0.26300`, Py 3.12) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`; preinstalled 1.1.3 single-pkg Pass) | Pass (single & multi-pkg `refs 8/8`, `macroExpansion=false`) | **Pre-fix (WEN-23):** single Pass, multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). Post-fix not yet re-run on Windows | Pass (trusted→`LSPServer`, untrusted+`cjls`→`cjls`, untrusted-only→fail-closed) |
+| macOS arm64 (`27.3`, Py 3.12/3.13) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`; `sdk-ohos-1.2.1` also Pass) | Pass (single & multi-pkg `refs 8/8`; `#466` SIGSEGV not reproduced) | **Pre-fix (`3d3f26d6`):** multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). **Post-fix (`44a16fd9`, Py 3.12; since `c2021069`):** Pass (single-pkg `refs 1/1`, `rename 2/2`; multi-pkg `refs 8/8`, `rename 9/9`; `cjpm build 0/0`; `doctor` rc=0; `c2021069` also verified single/alias/overload/multi-subdir & 12-occ fixture `refs 11/11`, `rename 12/12`, build `0/0`) | Pass (trusted→`LSPServer`, untrusted+`cjls`→`cjls` w/ `macroExpansion=false`, untrusted-only→fail-closed) |
+| Linux x64 (Ubuntu 20.04 / glibc 2.31, Py 3.12) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`) | **D2:** native launch fails (`GLIBC_2.32/2.34/2.38 not found`); Pass with glibc 2.39 loader shim (single & multi-pkg `refs 8/8`) | **Pre-fix (`3d3f26d6`):** single Pass, multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). **Post-fix (`44a16fd9`):** Pass (single-pkg `refs 1/1`, `rename 2/2`; multi-pkg `refs 8/8`, `rename 9/9`; `cjpm build 0/0`; `doctor` rc=0) | Pass (untrusted+`cjls` selects `cjls` w/ `macroExpansion=false`; native exec blocked by D2 on glibc < 2.38) |
+| Windows 11 x64 (`NT 10.0.26300`, Py 3.12) | Pass (single & multi-pkg `refs 8/8`, `rename 9/9`, build `0/0`; preinstalled 1.1.3 single-pkg Pass) | Pass (single & multi-pkg `refs 8/8`, `macroExpansion=false`) | **Pre-fix (`3d3f26d6`):** single Pass, multi-pkg failed (`D1`: `refs 4/8`, `rename 8/9`, build `0/1`). **Post-fix (`44a16fd9`):** Pass (single-pkg `refs 1/1`, `rename 2/2`; multi-pkg `refs 8/8`, `rename 9/9`; `cjpm build 0/0`; `doctor` rc=0) | Pass (trusted→`LSPServer`, untrusted+`cjls`→`cjls`, untrusted-only→fail-closed) |
 
 ### Upstream SDK 1.0.6 `LSPServer` Notes (`D1` Root Cause & Residual Boundary)
 
@@ -112,7 +117,7 @@ Verified in **WEN-23** against adapter commit `3d3f26d6` (using official SHA256-
 
 Repository layout: no root `cjpm.toml`, containing 3 submodules — `engine/shared`, `engine/shared-test` (depending on `path = "../shared"`), and `entry`.
 
-| Metric | Before (`v0.1.0`, no `multiModuleOption` / import sync) | After |
+| Metric | Before (initial prototype, no `multiModuleOption` / import sync) | After |
 | --- | --- | --- |
 | Git-root module discovery | Returned `0` references without a root `cjpm.toml` | Auto-discovers all `3` submodules from the git root |
 | Cross-module `find_references` (`Cell` in `shared` + `shared-test`) | Missed explicit `import` statements | **78/78** references in `shared` (**212** total across `shared` + `shared-test`) |
@@ -166,3 +171,7 @@ pytest -m integration         # real LSPServer integration smoke test
 - Official `LSPServer` cannot disable macro expansion for untrusted repositories (`CompilerCangjieProject.cpp:186`).
 - On macOS, SolidLSP may emit a harmless `Permission denied signaling process group ... with SIGTERM` warning during shutdown when the server process has already exited (upstream SolidLSP + macOS XNU zombie `killpg` behavior; no orphan process remains).
 - `solidlsp.language_server_registration` is the sole supported entry-point group (not unmerged Serena PR #1904's `serena.language_servers`).
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes and verified baselines.
