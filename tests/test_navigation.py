@@ -218,6 +218,7 @@ def test_lspserver_top_level_init_options_override_nested_and_empty_base_cmd(tmp
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
     _make_fake_sdk(sdk, system="Darwin")
@@ -257,6 +258,7 @@ def test_lspserver_warns_on_untrusted_project_with_explicit_backend(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
     _make_fake_sdk(sdk, system="Darwin")
@@ -295,6 +297,7 @@ def test_cjls_untrusted_project_forces_macro_expansion_false_for_all_variants(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
 
     fake_cjls = tmp_path / "cjls"
     fake_cjls.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -1509,6 +1512,7 @@ def test_scan_project_files_caches_by_mtime_size_and_bypasses_open_buffers(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
     from serena_cangjie.lspserver import _norm_abs_key, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
@@ -1604,6 +1608,7 @@ def test_scan_project_files_dedupes_in_repo_symlinks_and_prunes_unreadable_cache
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
     from serena_cangjie.lspserver import _norm_abs_key, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
@@ -2070,6 +2075,7 @@ def test_rename_rejects_empty_or_null_workspace_edit_for_lspserver_and_cjls(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
     from serena_cangjie.project import path_to_file_uri
 
     sdk = tmp_path / "cangjie"
@@ -2151,6 +2157,7 @@ def test_rename_rejects_when_sanitization_leaves_zero_edits_and_allows_valid_edi
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
     from serena_cangjie.project import path_to_file_uri
 
     sdk = tmp_path / "cangjie"
@@ -2228,7 +2235,9 @@ def test_rename_rejects_when_sanitization_leaves_zero_edits_and_allows_valid_edi
     assert ls.request_rename_symbol_edit("src/a.cj", 1, 12, "beta") == changes_edit
 
 
-def test_doctor_reports_rename_empty_edit_and_sync_guidance(tmp_path: Path) -> None:
+def test_doctor_reports_rename_empty_edit_and_sync_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     sdk_root = tmp_path / "cangjie"
     _make_fake_sdk(sdk_root, system=platform.system())
     env = os.environ.copy()
@@ -2268,6 +2277,31 @@ def test_doctor_reports_rename_empty_edit_and_sync_guidance(tmp_path: Path) -> N
     cjls_warnings = json.loads(proc_cjls.stdout)["warnings"]
     assert not any("workspace/didChangeWatchedFiles" in w for w in cjls_warnings)
     assert not any("documentChanges" in w for w in cjls_warnings)
+
+    # R2-02: --untrusted --backend auto with no cjls (selected_backend is None) must not emit LSPServer warnings
+    from serena_cangjie import cli as cli_mod
+    from serena_cangjie.detect import probe_environment as real_probe_environment
+
+    for var, val in (
+        ("CANGJIE_HOME", str(sdk_root)),
+        ("HOME", str(tmp_path)),
+        ("USERPROFILE", str(tmp_path)),
+        ("LOCALAPPDATA", str(tmp_path)),
+        ("PATH", ""),
+    ):
+        monkeypatch.setenv(var, val)
+    for var in ("CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        cli_mod,
+        "probe_environment",
+        lambda **kw: real_probe_environment(**kw, homes=[tmp_path], which_fn=lambda *_a, **_kw: None),
+    )
+    untrusted_report = cli_mod.collect_doctor_report(backend="auto", is_project_trusted=False)
+    assert untrusted_report["cjls"] is None
+    assert untrusted_report["selected_backend"] is None
+    assert not any("workspace/didChangeWatchedFiles" in w for w in untrusted_report["warnings"])
+    assert not any("documentChanges" in w for w in untrusted_report["warnings"])
 
 
 def _detect_sdk_cjc_version(sdk_root: Path) -> str:
@@ -2345,6 +2379,7 @@ def test_initialize_params_declare_did_change_watched_files_capability(tmp_path:
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
     exe = _make_fake_sdk(sdk, system=platform.system())
@@ -2379,6 +2414,7 @@ def test_lspserver_sync_file_system_changes_handles_create_modify_delete_and_ope
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
     from serena_cangjie.project import path_to_file_uri
 
     sdk = tmp_path / "cangjie"
@@ -2619,6 +2655,7 @@ def test_full_symbol_tree_syncs_once_and_file_buffer_skips_sync(tmp_path: Path, 
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
     exe = _make_fake_sdk(sdk, system=platform.system())
@@ -2676,6 +2713,7 @@ def test_sync_admission_rejects_non_cj_ignored_traversal_and_external_symlink(tm
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
     exe = _make_fake_sdk(sdk, system=platform.system())
@@ -2735,17 +2773,22 @@ def test_sync_admission_rejects_non_cj_ignored_traversal_and_external_symlink(tm
     ls.open_file_buffers = {}
     backend = ls._backend
 
+    def _norm_path(path: Path) -> str:
+        return _norm_resolved_str(_resolve_abs_path_str(path))
+
     # Baseline must exclude non-.cj, target/, .cache/, and symlink escaping allowed roots
     assert backend.sync_file_system_changes() == 0
     assert events == []
     stat_paths = {entry[3] for entry in backend._watched_file_stats.values()}
-    assert str(valid_cj) in stat_paths
-    assert str(non_cj) not in stat_paths
-    assert str(ignored_target) not in stat_paths
-    assert str(ignored_cache) not in stat_paths
-    assert str(ext_cj) not in stat_paths
+    valid_cj_norm = _norm_path(valid_cj)
+    assert valid_cj_norm in stat_paths
+    assert _norm_path(non_cj) not in stat_paths
+    assert _norm_path(ignored_target) not in stat_paths
+    assert _norm_path(ignored_cache) not in stat_paths
+    assert _norm_path(ext_cj) not in stat_paths
     if symlink_ok:
-        assert str(ext_link) not in stat_paths
+        assert _norm_resolved_str(str(ext_link)) not in stat_paths
+        assert _norm_path(ext_link) not in stat_paths
 
     # notify_files_created must reject non-.cj, target/, .cache/, ../ traversal, and external symlink
     bad_paths = ["src/notes.txt", "target/gen.cj", ".cache/a.cj", "../outside/secret.cj"]
@@ -2754,7 +2797,7 @@ def test_sync_admission_rejects_non_cj_ignored_traversal_and_external_symlink(tm
     ls.notify_files_created(bad_paths)
     assert events == []
     assert set(backend._watched_file_stats.keys()) == {
-        k for k, v in backend._watched_file_stats.items() if v[3] == str(valid_cj)
+        k for k, v in backend._watched_file_stats.items() if v[3] == valid_cj_norm
     }
 
     # Deleting nothing afterward must not emit phantom Deleted events
@@ -2769,6 +2812,7 @@ def test_sync_retries_after_read_or_notify_failure_and_serializes_concurrent_cal
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
     from serena_cangjie.lspserver import _norm_abs_key, _resolve_abs_path_str
 
     sdk = tmp_path / "cangjie"
@@ -2887,6 +2931,7 @@ def test_diagnostics_generation_wait_avoids_stale_short_circuit_and_empty_stall(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_resolved_str, _resolve_abs_path_str
     from serena_cangjie.project import path_to_file_uri
 
     sdk = tmp_path / "cangjie"
@@ -3054,8 +3099,10 @@ public class PatrolGame {
                 ]
             }
         )
-        # Follow up with notify_files_created() just as LanguageServerFileChangeNotifier does
+        # Follow up with notify_files_created() and open_file() just as LanguageServerFileChangeNotifier does
         ls.notify_files_created(["src/game/extra.cj"])
+        with ls.open_file("src/game/extra.cj"):
+            pass
 
         ml, mc = _find_occurrences(level_file, "maxNumber")[0]
         refs = ls.request_references("src/game/level.cj", ml, mc)

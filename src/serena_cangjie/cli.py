@@ -175,7 +175,10 @@ def collect_doctor_report(
     )
     registered, serena_version, ep_value, reg_error = _check_registration()
     warnings = [MACRO_SECURITY_WARNING]
-    if backend != "cjls" and (details.selected is None or details.selected.kind == "lspserver"):
+    if backend != "cjls" and (
+        (details.selected is not None and details.selected.kind == "lspserver")
+        or (details.selected is None and (backend == "lspserver" or is_project_trusted))
+    ):
         warnings.extend([RENAME_EMPTY_EDIT_WARNING, INDEX_SYNC_WARNING])
     if not is_project_trusted:
         warnings.append(
