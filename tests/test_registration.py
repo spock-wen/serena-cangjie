@@ -610,3 +610,219 @@ def test_doctor_untrusted_text_output_gives_actionable_next_steps(tmp_path: Path
     assert "v0.6.0" in out
     assert "SHA256SUMS" in out
     assert "#466" in out
+    assert "cjls executable" in out
+    assert "PermissionError" in out
+    assert 'backend: "lspserver"' in out
+
+
+def test_detect_explicit_cjls_missing_leads_with_cjls_guidance(tmp_path: Path) -> None:
+    from serena_cangjie.detect import CJLS_INSTALL_GUIDANCE, resolve_backend
+
+    empty_home = tmp_path / "empty_cjls"
+    empty_home.mkdir()
+    with pytest.raises(FileNotFoundError) as exc_info:
+        resolve_backend(
+            backend="cjls",
+            env={},
+            system="Linux",
+            homes=[empty_home],
+            which_fn=lambda _: None,
+        )
+    msg = str(exc_info.value)
+    assert "No usable cjls binary was found" in msg
+    assert "official Cangjie SDK (providing LSPServer) was not detected" not in msg
+    assert "v0.6.0" in msg
+    assert "SHA256SUMS" in msg
+    assert "v0.8.0" in msg
+    assert "#466" in msg
+    assert "SIGSEGV" in msg
+    assert "optional alternative for trusted repositories" in msg.lower()
+    assert "serena-cangjie doctor --backend cjls" in msg
+    assert msg.index("v0.6.0") < msg.index("https://cangjie-lang.cn/download")
+    assert msg.count(CJLS_INSTALL_GUIDANCE) == 1
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_cli_version_flag(flag: str) -> None:
+    from serena_cangjie import __version__
+
+    proc = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", flag],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == f"serena-cangjie {__version__}"
+    assert proc.stderr == ""
+
+
+def test_doctor_project_multimodule_empty_and_invalid_paths(tmp_path: Path) -> None:
+    sdk_root = tmp_path / "sdk" / "cangjie"
+    _make_fake_sdk(sdk_root, system=platform.system())
+    env = os.environ.copy()
+    env["CANGJIE_HOME"] = str(sdk_root)
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env["LOCALAPPDATA"] = str(tmp_path)
+    env["PATH"] = os.pathsep.join(
+        entry
+        for entry in env.get("PATH", "").split(os.pathsep)
+        if entry and not (Path(entry) / "cjls").exists() and not (Path(entry) / "cjls.exe").exists()
+    )
+    env.pop("CANGJIE_SDK_HOME", None)
+    env.pop("CANGJIE_PATH", None)
+
+    # Multi-module repository without root cjpm.toml
+    repo = tmp_path / "multi_repo"
+    for rel, toml in (
+        (
+            "engine/shared",
+            '[package]\nname = "shared"\nversion = "0.1.0"\nsrc-dir = "src"\n',
+        ),
+        (
+            "engine/shared-test",
+            '[package]\nname = "shared_test"\nversion = "0.1.0"\nsrc-dir = "src"\n'
+            '[dependencies]\nshared = { path = "../shared" }\n',
+        ),
+        (
+            "entry",
+            '[package]\nname = "entry"\nversion = "0.1.0"\nsrc-dir = "src"\n',
+        ),
+    ):
+        mod_dir = repo / rel
+        (mod_dir / "src").mkdir(parents=True)
+        (mod_dir / "cjpm.toml").write_text(toml, encoding="utf-8")
+
+    proc_json = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--project", str(repo), "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_json.returncode == 0, proc_json.stderr
+    assert proc_json.stderr == ""
+    data = json.loads(proc_json.stdout)
+    proj = data["project"]
+    assert proj["has_root_manifest"] is False
+    assert proj["module_count"] == 3
+    by_name = {m["name"]: m for m in proj["modules"]}
+    assert by_name["shared"]["path"] == "engine/shared"
+    assert by_name["shared_test"]["path"] == "engine/shared-test"
+    assert by_name["shared_test"]["requires"] == ["shared"]
+    assert by_name["entry"]["path"] == "entry"
+    assert proj["warnings"] == []
+
+    proc_text = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--project", str(repo)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_text.returncode == 0, proc_text.stderr
+    assert "Modules discovered: 3" in proc_text.stdout
+    assert "shared -> engine/shared" in proc_text.stdout
+    assert "shared_test -> engine/shared-test" in proc_text.stdout
+    assert "entry -> entry" in proc_text.stdout
+    assert "Traceback" not in proc_text.stderr
+
+    # Valid directory without any cjpm.toml captures warnings cleanly without polluting JSON stderr
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    proc_empty = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--project", str(empty_repo), "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_empty.returncode == 0, proc_empty.stderr
+    assert proc_empty.stderr == ""
+    empty_data = json.loads(proc_empty.stdout)
+    assert empty_data["project"]["module_count"] == 0
+    assert any("No cjpm.toml found" in w for w in empty_data["project"]["warnings"])
+    assert any("No cjpm.toml found" in w for w in empty_data["warnings"])
+
+    proc_empty_text = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--project", str(empty_repo)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_empty_text.returncode == 0, proc_empty_text.stderr
+    assert "Modules discovered: 0" in proc_empty_text.stdout
+    assert "Project warnings:" in proc_empty_text.stdout
+    assert "No cjpm.toml found" in proc_empty_text.stdout
+
+    # Nonexistent --project path exits with code 2 and single-line stderr (no traceback)
+    missing_repo = tmp_path / "no_such_repo"
+    proc_missing = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--project", str(missing_repo)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_missing.returncode == 2
+    assert "Traceback" not in proc_missing.stderr
+    assert "does not exist" in proc_missing.stderr
+    assert len(proc_missing.stderr.strip().splitlines()) == 1
+
+    # Regular file passed to --project exits with code 2 and single-line stderr (no traceback)
+    not_dir = tmp_path / "a_file.txt"
+    not_dir.write_text("hi\n", encoding="utf-8")
+    proc_file = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--project", str(not_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_file.returncode == 2
+    assert "Traceback" not in proc_file.stderr
+    assert "not a directory" in proc_file.stderr
+    assert len(proc_file.stderr.strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    "exc,expected_snippet",
+    [
+        (PermissionError("denied"), "permission denied"),
+        (OSError("disk error"), "disk error"),
+        (ValueError("bad value"), "bad value"),
+        (RuntimeError("boom"), "unexpected error (RuntimeError): boom"),
+    ],
+)
+def test_cli_main_suppresses_traceback_by_default_and_reraises_in_debug(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc: Exception,
+    expected_snippet: str,
+) -> None:
+    from serena_cangjie import cli
+
+    monkeypatch.delenv("SERENA_CANGJIE_DEBUG", raising=False)
+    monkeypatch.setattr(cli, "collect_doctor_report", lambda **_kwargs: (_ for _ in ()).throw(exc))
+
+    rc = cli.main(["doctor"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert expected_snippet in captured.err
+    assert "Traceback" not in captured.err
+    assert "--debug" in captured.err
+
+    # --debug after subcommand re-raises
+    with pytest.raises(type(exc)):
+        cli.main(["doctor", "--debug"])
+
+    # --debug before subcommand re-raises
+    with pytest.raises(type(exc)):
+        cli.main(["--debug", "doctor"])
+
+    # SERENA_CANGJIE_DEBUG=1 re-raises
+    monkeypatch.setenv("SERENA_CANGJIE_DEBUG", "1")
+    with pytest.raises(type(exc)):
+        cli.main(["doctor"])

@@ -1597,6 +1597,91 @@ def test_scan_project_files_caches_by_mtime_size_and_bypasses_open_buffers(
     assert unused_key not in backend._file_scan_cache
 
 
+def test_scan_project_files_dedupes_in_repo_symlinks_and_prunes_unreadable_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.lspserver import _norm_abs_key, _resolve_abs_path_str
+
+    sdk = tmp_path / "cangjie"
+    exe = _make_fake_sdk(sdk, system=platform.system())
+    repo = (tmp_path / "sym_cache_repo").resolve()
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "src" / "app").mkdir(parents=True)
+    (repo / "cjpm.toml").write_text(
+        '[package]\nname = "srepo"\nversion = "0.1.0"\nsrc-dir = "src"\n', encoding="utf-8"
+    )
+    def_file = repo / "src" / "pkg" / "item.cj"
+    def_file.write_text("package srepo.pkg\npublic class Item {}\n", encoding="utf-8")
+    use_file = repo / "src" / "app" / "use.cj"
+    use_file.write_text(
+        "package srepo.app\nimport srepo.pkg.Item\npublic func make(): Item { return Item() }\n",
+        encoding="utf-8",
+    )
+
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp"),
+        project_data_path=str(tmp_path / "proj_data"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver", "ls_path": str(exe)}},
+    )
+    ls = CangjieLanguageServer(cfg, str(repo), settings)
+    backend = ls._backend
+    def_key = _norm_abs_key(_resolve_abs_path_str(def_file), case_insensitive=backend._case_insensitive)
+    use_key = _norm_abs_key(_resolve_abs_path_str(use_file), case_insensitive=backend._case_insensitive)
+
+    # P2-3a: cache miss after (mtime_ns, size) change when file becomes unreadable drops stale entry
+    dc1, cands1 = backend._scan_project_files("srepo.pkg", "Item", {})
+    assert dc1 == 1
+    assert len(cands1) == 1
+    assert def_key in backend._file_scan_cache
+    assert use_key in backend._file_scan_cache
+
+    orig_read_abs = backend._read_abs_text
+    st = def_file.stat()
+    os.utime(def_file, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+
+    def _fail_def_read(abs_path, open_map):
+        if _norm_abs_key(_resolve_abs_path_str(abs_path), case_insensitive=backend._case_insensitive) == def_key:
+            return None
+        return orig_read_abs(abs_path, open_map)
+
+    monkeypatch.setattr(backend, "_read_abs_text", _fail_def_read)
+    dc2, cands2 = backend._scan_project_files("srepo.pkg", "Item", {})
+    assert dc2 == 0
+    assert len(cands2) == 1
+    assert def_key not in backend._file_scan_cache
+
+    # P2-3b: cache hit for import candidate that becomes unreadable also drops stale entry
+    def _fail_use_read(abs_path, open_map):
+        if _norm_abs_key(_resolve_abs_path_str(abs_path), case_insensitive=backend._case_insensitive) == use_key:
+            return None
+        return orig_read_abs(abs_path, open_map)
+
+    monkeypatch.setattr(backend, "_read_abs_text", _fail_use_read)
+    dc3, cands3 = backend._scan_project_files("srepo.pkg", "Item", {})
+    assert dc3 == 1
+    assert cands3 == []
+    assert use_key not in backend._file_scan_cache
+
+    # Restore reader for P2-1 symlink dedup check
+    monkeypatch.setattr(backend, "_read_abs_text", orig_read_abs)
+    link_before = repo / "src" / "pkg" / "a_link.cj"
+    link_after = repo / "src" / "pkg" / "z_link.cj"
+    try:
+        link_before.symlink_to(def_file)
+        link_after.symlink_to(def_file)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks are not available in this environment")
+
+    dc4, cands4 = backend._scan_project_files("srepo.pkg", "Item", {})
+    assert dc4 == 1
+    assert len(cands4) == 1
+
+
 def test_lspserver_and_cjls_start_server_reset_state_and_fail_fast_on_crash() -> None:
     from solidlsp.ls_exceptions import SolidLSPException
 

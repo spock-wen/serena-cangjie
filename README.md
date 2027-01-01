@@ -4,6 +4,28 @@ External [Serena](https://github.com/oraios/serena) / SolidLSP adapter for the C
 
 Installs alongside `serena-agent>=2.1.0,<3` and auto-registers `cangjie` through the official `solidlsp.language_server_registration` entry point without modifying Serena's source code.
 
+## Quickstart (1-Command Install + Self-Check)
+
+> **Availability note:** Installation from GitHub is available now. **PyPI is not published yet** (pending release gates).
+
+Install `serena-cangjie` together with `serena-agent`:
+
+```bash
+# Recommended with uv
+uv tool install --with "git+https://github.com/spock-wen/serena-cangjie.git" serena-agent
+
+# Or with pip
+pip install "git+https://github.com/spock-wen/serena-cangjie.git"
+```
+
+Run a one-command self-check (including `cjpm.toml` module discovery on a real repository):
+
+```bash
+serena-cangjie --version
+serena-cangjie doctor
+serena-cangjie doctor --project /path/to/your-cangjie-repo
+```
+
 ## License & Dependency Notice
 
 - **`serena-cangjie` itself is licensed under MIT** (it only references `solidlsp` interfaces).
@@ -65,12 +87,50 @@ On macOS, SolidLSP launches subprocesses via `/bin/sh -c` (`shell=True`), which 
 - **`v0.8.0` has no prebuilt release binaries.**
 - **macOS warning**: see `ide4cj/cjls` issue **#466** for known `SIGSEGV` crashes on macOS.
 
+## Real-World Verification & Benchmarks (Before vs After)
+
+### Real Multi-Module Repository: `spock-wen/yilu-xundian` (`64ed5227`)
+
+Repository layout: no root `cjpm.toml`, containing 3 submodules — `engine/shared`, `engine/shared-test` (depending on `path = "../shared"`), and `entry`.
+
+| Metric | Before (`v0.1.0`, no `multiModuleOption` / import sync) | After |
+| --- | --- | --- |
+| Git-root module discovery | Returned `0` references without a root `cjpm.toml` | Auto-discovers all `3` submodules from the git root |
+| Cross-package `find_references` (`Cell` in `shared`) | Missed explicit `import` statements | **78/78** references in `shared` (**212** total across `shared` + `shared-test`) |
+| Cross-module `rename_symbol` | Missed external `../shared` brace imports; `cjpm build` / `cjpm test` failed (`exit 1`) | Applies **213** edits (including external `../shared` brace imports); `cjpm build` (`rc=0`) and `cjpm test` (**66/66** passed) |
+| Serena git-root `rename_symbol` | Failed without root `cjpm.toml` / import sync | Both `cjpm build` and `cjpm test` pass; unrelated `entry` module untouched |
+
+### Large-Repo Scan & Crash Recovery Benchmarks (Apple Silicon + `sdk-ohos-1.2.1`)
+
+| Benchmark | Before | After |
+| --- | --- | --- |
+| `official/cangjie_tools` (1,400 `.cj`, 112 manifests, 81 modules) — scan | 10,875 ms | **79.8 ms (136.3×)** |
+| `official/cangjie_tools` — warm `references` | 10,949 ms | **88.6 ms (123.5×)** |
+| `sig/cjnum` (450 `.cj`) — scan | 152.2 ms | **11.1 ms (13.8×)** |
+| `sig/cjnum` — warm `references` | 158.4 ms | **14.6 ms (10.8×)** |
+| `sig/cjoy` (349 `.cj`) — scan | 82.4 ms | **12.8 ms (6.5×)** |
+| Crash recovery (`SIGKILL` detection) | 180 s timeout | **3.35 ms** |
+| Crash recovery (`stop()/start()` restart to cross-package nav) | — | **~0.21 s**, zero orphan processes |
+
 ## Diagnostics & Verification
 
 ```bash
+serena-cangjie --version
 serena-cangjie doctor
+serena-cangjie doctor --project /path/to/your-cangjie-repo
 serena-cangjie doctor --untrusted
 serena-cangjie doctor --json
+```
+
+CLI errors print concise single-line diagnostics without raw Python tracebacks by default. Pass `--debug` (or set `SERENA_CANGJIE_DEBUG=1`) to re-raise full tracebacks when troubleshooting.
+
+## Workspace Artifacts (`.gitignore` Note)
+
+Even when launched with `--enable-log=false`, official `LSPServer` writes `.cache/` (`astdata/`, `index/`) and `*.cj.macrocall` files inside the indexed repository. Consider adding these entries to `.gitignore`:
+
+```gitignore
+.cache/
+*.cj.macrocall
 ```
 
 Run tests:

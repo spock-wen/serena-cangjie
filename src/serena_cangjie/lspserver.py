@@ -1200,7 +1200,6 @@ class OfficialLspServerBackend:
                 st = os.stat(cand_abs)
             except OSError:
                 return
-            seen_disk_files.add(norm_abs)
             cached = self._file_scan_cache.get(norm_abs)
             cand_text: str | None = None
             if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
@@ -1208,6 +1207,7 @@ class OfficialLspServerBackend:
             else:
                 cand_text = self._read_abs_text(cand_abs, open_map)
                 if cand_text is None:
+                    self._file_scan_cache.pop(norm_abs, None)
                     return
                 pkg_name, has_import, decl_counts, imported_keys = extract_file_scan_summary(cand_text)
                 self._file_scan_cache[norm_abs] = (
@@ -1219,13 +1219,16 @@ class OfficialLspServerBackend:
                     imported_keys,
                 )
 
+            if has_import and import_key in imported_keys and cand_text is None:
+                cand_text = self._read_abs_text(cand_abs, open_map)
+                if cand_text is None:
+                    self._file_scan_cache.pop(norm_abs, None)
+                    return
+
+            seen_disk_files.add(norm_abs)
             if pkg_name == target_pkg:
                 decl_count += decl_counts.get(norm_old, 0)
-            if has_import and import_key in imported_keys:
-                if cand_text is None:
-                    cand_text = self._read_abs_text(cand_abs, open_map)
-                    if cand_text is None:
-                        return
+            if has_import and import_key in imported_keys and cand_text is not None:
                 descs = find_explicit_import_edit_descriptors(cand_text, target_pkg, norm_old)
                 if descs:
                     candidates.append((norm_abs, cand_abs, rel_to_repo, in_repo, cand_text, descs))
@@ -1254,7 +1257,8 @@ class OfficialLspServerBackend:
                 for filename in sorted(filenames):
                     if not filename.endswith(".cj"):
                         continue
-                    _visit(cur_dir / filename, pre_resolved=True)
+                    file_path = cur_dir / filename
+                    _visit(file_path, pre_resolved=not file_path.is_symlink())
 
         # Include any unsaved in-memory .cj buffers not present on disk.
         for _norm_abs, (buf_abs, _contents) in open_map.items():
