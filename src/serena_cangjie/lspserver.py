@@ -341,10 +341,10 @@ def _relative_parts_within_root(
     cmp_root = raw_root.casefold() if case_insensitive else raw_root
     if cmp_abs == cmp_root:
         return ()
-    if cmp_root == "/":
-        if not cmp_abs.startswith("/"):
+    if cmp_root == "/" or (len(cmp_root) == 3 and cmp_root[1:3] == ":/"):
+        if not cmp_abs.startswith(cmp_root):
             return None
-        tail = raw_abs[1:]
+        tail = raw_abs[len(raw_root) :]
     else:
         prefix = cmp_root + "/"
         if not cmp_abs.startswith(prefix):
@@ -411,15 +411,62 @@ def _parse_location_abs(
     return _norm_abs_key(abs_path, case_insensitive=case_insensitive), abs_path, line, col, posix_rel
 
 
-def _is_brace_depth_zero_at(text: str, line: int, u16_col: int) -> bool:
-    """Return True when masked source brace depth immediately before ``(line, u16_col)`` is 0."""
+_DECL_KEYWORDS = frozenset(
+    {"func", "class", "struct", "enum", "interface", "let", "var", "const", "type", "macro"}
+)
+_DECL_MODIFIERS = frozenset(
+    {
+        "public",
+        "private",
+        "protected",
+        "internal",
+        "static",
+        "open",
+        "abstract",
+        "sealed",
+        "override",
+        "redef",
+        "mut",
+        "unsafe",
+        "foreign",
+        "const",
+        "operator",
+    }
+)
+
+
+def _prev_masked_token(masked: str, cursor: int) -> tuple[str | None, int]:
+    while cursor > 0 and masked[cursor - 1] in " \t\r\n":
+        cursor -= 1
+    if cursor == 0:
+        return None, 0
+    ch = masked[cursor - 1]
+    if ch.isalnum() or ch == "_":
+        end = cursor
+        while cursor > 0 and (masked[cursor - 1].isalnum() or masked[cursor - 1] == "_"):
+            cursor -= 1
+        return masked[cursor:end], cursor
+    return ch, cursor - 1
+
+
+def _extract_decl_header_at(text: str, line: int, u16_col: int) -> tuple[str | None, str | None, bool, int]:
+    """Return ``(ident_name, decl_keyword, is_private, brace_depth)`` at ``(line, u16_col)``."""
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     masked = _mask_comments_and_strings(norm)
-    masked_lines = masked.split("\n")
     orig_lines = norm.split("\n")
-    if line < 0 or line >= len(masked_lines):
-        return False
+    masked_lines = masked.split("\n")
+    if line < 0 or line >= len(orig_lines):
+        return None, None, False, -1
     char_idx = _u16_col_to_char_idx(orig_lines[line], u16_col)
+    line_offset = sum(len(ln) + 1 for ln in orig_lines[:line])
+    ident_name: str | None = None
+    ident_start_in_line: int | None = None
+    for match in re.finditer(r"`?[A-Za-z_][A-Za-z0-9_]*`?", orig_lines[line]):
+        if match.start() <= char_idx < match.end():
+            ident_name = match.group(0).strip("`")
+            ident_start_in_line = match.start()
+            break
+    target_offset = line_offset + (ident_start_in_line if ident_start_in_line is not None else char_idx)
     depth = 0
     for idx in range(line):
         for ch in masked_lines[idx]:
@@ -427,27 +474,53 @@ def _is_brace_depth_zero_at(text: str, line: int, u16_col: int) -> bool:
                 depth += 1
             elif ch == "}" and depth > 0:
                 depth -= 1
-    for ch in masked_lines[line][:char_idx]:
+    local_end = ident_start_in_line if ident_start_in_line is not None else char_idx
+    for ch in masked_lines[line][:local_end]:
         if ch == "{":
             depth += 1
         elif ch == "}" and depth > 0:
             depth -= 1
-    return depth == 0
+    kw, cursor = _prev_masked_token(masked, target_offset)
+    if kw not in _DECL_KEYWORDS:
+        return ident_name, None, False, depth
+    is_private = False
+    while True:
+        mod, cursor = _prev_masked_token(masked, cursor)
+        if mod is None or mod not in _DECL_MODIFIERS:
+            break
+        if mod == "private":
+            is_private = True
+    return ident_name, kw, is_private, depth
+
+
+def _is_line_private_decl(text: str, line: int, u16_col: int) -> bool:
+    _ident, kw, is_private, _depth = _extract_decl_header_at(text, line, u16_col)
+    if kw is not None and is_private:
+        return True
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    masked_lines = _mask_comments_and_strings(norm).split("\n")
+    orig_lines = norm.split("\n")
+    if line < 0 or line >= len(masked_lines):
+        return False
+    char_idx = _u16_col_to_char_idx(orig_lines[line], u16_col)
+    prefix = masked_lines[line][:char_idx]
+    return bool(re.search(r"\bprivate\b", prefix))
 
 
 def _is_outside_workspace_error(exc: Exception) -> bool:
     return "outside of configured workspaces" in str(exc).lower()
 
 
-def _is_line_private_decl(text: str, line: int, u16_col: int) -> bool:
-    masked = _mask_comments_and_strings(text.replace("\r\n", "\n").replace("\r", "\n"))
-    lines = masked.split("\n")
-    if line < 0 or line >= len(lines):
-        return False
-    orig_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    char_idx = _u16_col_to_char_idx(orig_lines[line], u16_col)
-    prefix = lines[line][:char_idx]
-    return bool(re.search(r"\bprivate\b", prefix))
+def _is_top_level_decl_at(text: str, line: int, u16_col: int, old_name: str) -> bool:
+    """Return True when ``(line, u16_col)`` is a non-private top-level declaration named ``old_name``."""
+    ident, kw, is_private, depth = _extract_decl_header_at(text, line, u16_col)
+    return (
+        depth == 0
+        and kw is not None
+        and not is_private
+        and ident is not None
+        and ident == old_name.strip("`")
+    )
 
 
 def _is_top_level_root_symbol(doc_symbols: Any, def_line: int, def_col: int) -> bool | None:
@@ -887,10 +960,7 @@ class OfficialLspServerBackend:
             return None
 
         def _lexical_top_level_ok() -> bool:
-            return (
-                _is_brace_depth_zero_at(def_text, def_line, def_col)
-                and count_top_level_declarations(def_text, old_name) > 0
-            )
+            return _is_top_level_decl_at(def_text, def_line, def_col, old_name)
 
         in_repo = _is_within_root(def_abs, repo_root, case_insensitive=self._case_insensitive)
         if not in_repo:

@@ -57,11 +57,31 @@ _TOP_LEVEL_DECL_RE = re.compile(
 )
 
 
+def _is_windows_unc_posix(raw: str) -> bool:
+    """Return True for forward-slash UNC paths like ``//server/share`` or ``//server/share/a.cj``."""
+    return raw.startswith("//") and not raw.startswith("///") and len(raw[2:].split("/", 1)) == 2 and all(
+        part for part in raw[2:].split("/", 1)
+    )
+
+
 def _is_windows_path(raw: str) -> bool:
     return bool(
         _WINDOWS_DRIVE_RE.match(raw)
         or _WINDOWS_DRIVE_ONLY_RE.match(raw)
         or raw.startswith("\\\\")
+        or _is_windows_unc_posix(raw)
+    )
+
+
+def _looks_like_windows_drive_uri_path(decoded_path: str) -> bool:
+    """Return True for URI paths like ``/C:/work/a.cj``, ``/c:/``, or ``/C:`` (not ``/a:b/foo.cj``)."""
+    return (
+        len(decoded_path) >= 3
+        and decoded_path[0] == "/"
+        and decoded_path[1].isascii()
+        and decoded_path[1].isalpha()
+        and decoded_path[2] == ":"
+        and (len(decoded_path) == 3 or decoded_path[3] == "/")
     )
 
 
@@ -123,16 +143,20 @@ def abs_path_from_uri(
 
     decoded_path = unquote(parsed.path)
     netloc = unquote(parsed.netloc)
-    looks_like_win_drive = len(decoded_path) >= 3 and decoded_path[0] == "/" and decoded_path[2] == ":"
-    is_win = effective_system == "Windows" or bool(netloc) or looks_like_win_drive
+    is_unc_netloc = bool(netloc) and netloc.lower() != "localhost"
+    looks_like_win_drive = _looks_like_windows_drive_uri_path(decoded_path)
+    is_win = effective_system == "Windows" or is_unc_netloc or looks_like_win_drive
 
     if is_win:
-        if netloc:
+        if is_unc_netloc:
             norm = PureWindowsPath(f"//{netloc}{decoded_path}").as_posix()
         else:
             stripped_path = decoded_path[1:] if looks_like_win_drive else decoded_path
             norm = PureWindowsPath(_strip_windows_extended_prefix(stripped_path).replace("/", "\\")).as_posix()
-        if len(norm) > 3 or (len(norm) > 1 and not _WINDOWS_DRIVE_RE.match(norm)):
+        if _WINDOWS_DRIVE_RE.match(norm):
+            if len(norm) > 3:
+                norm = norm.rstrip("/") or norm
+        elif len(norm) > 1:
             norm = norm.rstrip("/") or norm
         return norm
 
@@ -160,13 +184,15 @@ def rel_path_from_uri(
     decoded_path = unquote(parsed.path)
     netloc = unquote(parsed.netloc)
     root_raw = str(root_path)
-    is_win = effective_system == "Windows" or _is_windows_path(root_raw) or bool(netloc)
+    is_unc_netloc = bool(netloc) and netloc.lower() != "localhost"
+    looks_like_win_drive = _looks_like_windows_drive_uri_path(decoded_path)
+    is_win = effective_system == "Windows" or _is_windows_path(root_raw) or is_unc_netloc
 
     if is_win:
-        if netloc:
+        if is_unc_netloc:
             uri_norm = PureWindowsPath(f"//{netloc}{decoded_path}").as_posix().rstrip("/")
         else:
-            stripped_path = decoded_path[1:] if len(decoded_path) >= 3 and decoded_path[0] == "/" and decoded_path[2] == ":" else decoded_path
+            stripped_path = decoded_path[1:] if looks_like_win_drive else decoded_path
             uri_norm = PureWindowsPath(_strip_windows_extended_prefix(stripped_path).replace("/", "\\")).as_posix().rstrip("/")
         root_norm = PureWindowsPath(_strip_windows_extended_prefix(root_raw).replace("/", "\\")).as_posix().rstrip("/")
         cmp_uri = uri_norm.lower() if effective_ci else uri_norm
@@ -529,7 +555,9 @@ class _ProjectBuilder:
         *,
         inherited_deps: list[tuple[str, Any, bool]] | None = None,
         inherited_cond_opts: Mapping[str, str] | None = None,
+        apply_inherited_to_self: bool = True,
         workspace_member_map: Mapping[str, Path] | None = None,
+        workspace_member_dirs: frozenset[Path] | None = None,
         workspace_combined: Mapping[str, Any] | None = None,
         workspace_root: Path | None = None,
     ) -> str | None:
@@ -562,7 +590,11 @@ class _ProjectBuilder:
         self.dir_to_name[canon_dir] = name
         self.name_to_dir[name] = canon_dir
 
-        mod_cond = dict(inherited_cond_opts) if inherited_cond_opts else {}
+        mod_cond = (
+            dict(inherited_cond_opts)
+            if (apply_inherited_to_self and inherited_cond_opts)
+            else {}
+        )
         mod_cond.update(
             _collect_condition_compile_options(
                 pkg,
@@ -586,7 +618,7 @@ class _ProjectBuilder:
 
         requires: dict[str, dict[str, Any]] = {}
         dep_items: list[tuple[Path, str, Any, bool]] = []
-        if inherited_deps and workspace_root is not None:
+        if apply_inherited_to_self and inherited_deps and workspace_root is not None:
             for dep_key, dep_spec, is_script in inherited_deps:
                 dep_items.append((workspace_root, dep_key, dep_spec, is_script))
         for dep_key, dep_spec, is_script in _collect_raw_deps(data, system=self.system, machine=self.machine):
@@ -620,11 +652,17 @@ class _ProjectBuilder:
                 log.warning("Skipping local path dependency '%s' without valid cjpm.toml: %s", dep_key, dep_dir)
                 continue
 
+            is_ws_member = bool(workspace_member_dirs and dep_dir in workspace_member_dirs)
             dep_name = self.register_module(
                 dep_dir,
                 dep_data,
+                inherited_deps=inherited_deps if is_ws_member else None,
+                inherited_cond_opts=inherited_cond_opts if is_ws_member else None,
+                apply_inherited_to_self=is_ws_member,
                 workspace_member_map=workspace_member_map,
+                workspace_member_dirs=workspace_member_dirs,
                 workspace_combined=workspace_combined,
+                workspace_root=workspace_root if is_ws_member else None,
             )
             if not dep_name:
                 continue
@@ -709,6 +747,7 @@ def _register_manifest_data(
 
         inherited_deps = _collect_raw_deps(data, system=effective_system, machine=effective_machine)
         workspace_combined = _get_combined_map(data)
+        workspace_member_dirs = frozenset(m_dir.resolve(strict=False) for m_dir, _ in member_manifests)
         inherited_cond: dict[str, str] | None = None
         if is_discovered:
             host_targets = list(
@@ -720,9 +759,13 @@ def _register_manifest_data(
             builder.register_module(
                 manifest_dir,
                 data,
+                inherited_deps=inherited_deps,
                 inherited_cond_opts=inherited_cond,
+                apply_inherited_to_self=False,
                 workspace_member_map=workspace_member_map,
+                workspace_member_dirs=workspace_member_dirs,
                 workspace_combined=workspace_combined,
+                workspace_root=manifest_dir,
             )
         for member_dir, member_data in member_manifests:
             builder.register_module(
@@ -730,7 +773,9 @@ def _register_manifest_data(
                 member_data,
                 inherited_deps=inherited_deps,
                 inherited_cond_opts=inherited_cond,
+                apply_inherited_to_self=True,
                 workspace_member_map=workspace_member_map,
+                workspace_member_dirs=workspace_member_dirs,
                 workspace_combined=workspace_combined,
                 workspace_root=manifest_dir,
             )
@@ -742,6 +787,25 @@ def _register_manifest_data(
 
     log.warning("Neither [package] nor [workspace] found in %s", manifest_dir / "cjpm.toml")
     return None, None, False
+
+
+def _collect_explicit_path_dep_targets(
+    entries: list[tuple[Path, dict[str, Any]]],
+    *,
+    system: str,
+    machine: str,
+) -> set[Path]:
+    """Return canonical directories explicitly targeted by ``path = "..."`` dependencies."""
+    targets: set[Path] = set()
+    for sub_dir, sub_data in entries:
+        for _dep_key, dep_spec, _is_script in _collect_raw_deps(sub_data, system=system, machine=machine):
+            if isinstance(dep_spec, Mapping):
+                raw_path = dep_spec.get("path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    target = _resolve_path(sub_dir, raw_path.strip())
+                    if target != sub_dir:
+                        targets.add(target)
+    return targets
 
 
 def build_project_init_options(
@@ -768,11 +832,34 @@ def build_project_init_options(
     manifest = root / "cjpm.toml"
     if not manifest.is_file():
         sub_dirs = _discover_subproject_manifests(root)
+        discovered_entries: list[tuple[Path, dict[str, Any]]] = []
         for sub_dir in sub_dirs:
-            if sub_dir in builder.visited:
-                continue
             sub_data = builder.load_manifest(sub_dir)
             if sub_data is None:
+                continue
+            discovered_entries.append((sub_dir, sub_data))
+
+        explicit_path_targets = _collect_explicit_path_dep_targets(
+            discovered_entries, system=effective_system, machine=effective_machine
+        )
+        # Register workspaces first (so members inherit workspace settings), then explicit
+        # path-dependency targets (so alphabetically earlier duplicate-named copies cannot
+        # shadow them), and finally remaining standalone subprojects.
+        ws_entries = [
+            (d, data) for d, data in discovered_entries if isinstance(data.get("workspace"), Mapping)
+        ]
+        target_entries = [
+            (d, data)
+            for d, data in discovered_entries
+            if not isinstance(data.get("workspace"), Mapping) and d in explicit_path_targets
+        ]
+        other_entries = [
+            (d, data)
+            for d, data in discovered_entries
+            if not isinstance(data.get("workspace"), Mapping) and d not in explicit_path_targets
+        ]
+        for sub_dir, sub_data in (*ws_entries, *target_entries, *other_entries):
+            if sub_dir in builder.visited:
                 continue
             _register_manifest_data(
                 builder,

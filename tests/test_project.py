@@ -1417,3 +1417,152 @@ def test_external_path_dep_lexical_check_refs_and_rename_modes(tmp_path: Path) -
     ov_uris = {e["textDocument"]["uri"] for e in ov_res["documentChanges"]}
     assert ov_uris == {path_to_file_uri(level_file)}
     assert any(te["newText"] == ", GridCell" for te in ov_res["documentChanges"][0]["edits"])
+
+
+def test_discovered_explicit_path_dep_not_shadowed_by_duplicate_subdir(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    from serena_cangjie.project import build_project_init_options, path_to_file_uri
+
+    repo = tmp_path / "dup_shadow_repo"
+    dup_first = repo / "aaa_dup"
+    shared = repo / "engine" / "shared"
+    shared_test = repo / "engine" / "shared-test"
+    for d in (dup_first, shared, shared_test):
+        (d / "src").mkdir(parents=True)
+
+    (dup_first / "cjpm.toml").write_text('[package]\nname = "yilu_zip"\n', encoding="utf-8")
+    (shared / "cjpm.toml").write_text('[package]\nname = "yilu_zip"\n', encoding="utf-8")
+    (shared_test / "cjpm.toml").write_text(
+        '[package]\nname = "yilu_zip_test"\n[dependencies]\nyilu_zip = { path = "../shared" }\n',
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="serena_cangjie.project"):
+        opts = build_project_init_options(repo)
+
+    mm = opts["multiModuleOption"]
+    assert path_to_file_uri(shared) in mm
+    assert path_to_file_uri(dup_first) not in mm
+    assert mm[path_to_file_uri(shared_test)]["requires"] == {
+        "yilu_zip": {"path": path_to_file_uri(shared)}
+    }
+    assert any("duplicate module name 'yilu_zip'" in r.message for r in caplog.records)
+
+
+def test_windows_unc_localhost_drive_validation_and_drive_root_boundaries() -> None:
+    from serena_cangjie.lspserver import _is_within_root, _resolve_abs_path_str
+    from serena_cangjie.project import (
+        abs_path_from_uri,
+        path_to_file_uri,
+        rel_path_from_uri,
+    )
+
+    # UNC normalization must be idempotent and preserve host through URI round-trips.
+    unc_once = _resolve_abs_path_str(r"\\server\share\a.cj")
+    unc_twice = _resolve_abs_path_str(unc_once)
+    assert unc_once == "//server/share/a.cj"
+    assert unc_twice == unc_once
+    assert _is_within_root(
+        abs_path_from_uri("file://server/share/repo/a.cj"),
+        r"\\server\share\repo",
+        case_insensitive=True,
+    )
+    assert path_to_file_uri(abs_path_from_uri("file://server/share/ext/a.cj")) == (
+        "file://server/share/ext/a.cj"
+    )
+    assert not _is_within_root(
+        abs_path_from_uri("file://other/share/repo/a.cj"),
+        r"\\server\share\repo",
+        case_insensitive=True,
+    )
+
+    # RFC 8089 file://localhost/ URIs must be treated as local, not UNC host "localhost".
+    assert abs_path_from_uri("file://localhost/C:/work/a.cj") == "C:/work/a.cj"
+    assert (
+        rel_path_from_uri(r"C:\work", "file://localhost/C:/work/src/a.cj", system="Windows")
+        == "src/a.cj"
+    )
+    assert abs_path_from_uri("file://localhost/Users/dev/a.cj", system="Darwin") == "/Users/dev/a.cj"
+
+    # POSIX path containing a colon in its first segment must not be misread as a Windows drive.
+    assert abs_path_from_uri("file:///a:b/foo.cj", system="Linux") == "/a:b/foo.cj"
+    assert abs_path_from_uri("file:///1:/foo.cj", system="Linux") == "/1:/foo.cj"
+
+    # Windows drive root boundary must not construct "c://" prefix.
+    assert _is_within_root("C:/src/a.cj", "C:/", case_insensitive=True)
+    assert _is_within_root("C:/", "C:/", case_insensitive=True)
+    assert not _is_within_root("D:/src/a.cj", "C:/", case_insensitive=True)
+
+
+def test_subworkspace_member_recursive_dep_inherits_cfg_and_deps(tmp_path: Path) -> None:
+    from serena_cangjie.project import build_project_init_options, path_to_file_uri
+
+    repo = tmp_path / "subws_repo"
+    ws = repo / "ws"
+    mem_b = ws / "mem_b"
+    mem_a = ws / "mem_a"
+    common = repo / "common"
+    for d in (mem_b, mem_a, common):
+        (d / "src").mkdir(parents=True)
+
+    (ws / "cjpm.toml").write_text(
+        '[workspace]\nmembers = ["mem_b", "mem_a"]\ncompile-option = "--cfg ws_cfg=on"\n'
+        '[dependencies]\ncommon = { path = "../common" }\n',
+        encoding="utf-8",
+    )
+    (mem_b / "cjpm.toml").write_text(
+        '[package]\nname = "mem_b"\n[dependencies]\nmem_a = { path = "../mem_a" }\n',
+        encoding="utf-8",
+    )
+    (mem_a / "cjpm.toml").write_text(
+        '[package]\nname = "mem_a"\ncompile-option = "--cfg a_only=1"\n',
+        encoding="utf-8",
+    )
+    (common / "cjpm.toml").write_text('[package]\nname = "common"\n', encoding="utf-8")
+
+    opts = build_project_init_options(repo)
+    mm = opts["multiModuleOption"]
+    assert opts["moduleConditionCompileOption"]["mem_b"] == {"ws_cfg": "on"}
+    assert opts["moduleConditionCompileOption"]["mem_a"] == {"ws_cfg": "on", "a_only": "1"}
+    assert "common" not in opts["moduleConditionCompileOption"]
+    assert mm[path_to_file_uri(mem_b)]["requires"] == {
+        "common": {"path": path_to_file_uri(common)},
+        "mem_a": {"path": path_to_file_uri(mem_a)},
+    }
+    assert mm[path_to_file_uri(mem_a)]["requires"] == {
+        "common": {"path": path_to_file_uri(common)}
+    }
+
+
+def test_external_lexical_check_rejects_params_generics_and_multiline_private() -> None:
+    from serena_cangjie.lspserver import _is_line_private_decl, _is_top_level_decl_at
+
+    src = (
+        "package demo.ext\n"
+        "\n"
+        "public let x: Int64 = 1\n"
+        "public func foo(x: Int64): Int64 { return x }\n"
+        "public struct T {}\n"
+        "public class Box<T> {}\n"
+        "private\n"
+        "func secret(): Int64 { return 0 }\n"
+        "public\n"
+        "class Cell {}\n"
+        "private func prevPriv(): Int64 { return 0 }\n"
+        "public let afterPriv: Int64 = 1\n"
+    )
+    assert _is_top_level_decl_at(src, 2, 11, "x")
+    # Parameter `x` on line 3 must be rejected even though top-level `let x` exists on line 2.
+    assert not _is_top_level_decl_at(src, 3, 16, "x")
+    assert _is_top_level_decl_at(src, 4, 14, "T")
+    # Generic parameter `<T>` on line 5 must be rejected even though top-level `struct T` exists.
+    assert not _is_top_level_decl_at(src, 5, 17, "T")
+    # Multiline `private\nfunc secret` must be rejected by both helpers.
+    assert _is_line_private_decl(src, 7, 5)
+    assert not _is_top_level_decl_at(src, 7, 5, "secret")
+    # Multiline `public\nclass Cell` must be accepted; `private` on previous declaration must not leak.
+    assert not _is_line_private_decl(src, 9, 6)
+    assert _is_top_level_decl_at(src, 9, 6, "Cell")
+    assert not _is_line_private_decl(src, 11, 11)
+    assert _is_top_level_decl_at(src, 11, 11, "afterPriv")
