@@ -42,16 +42,18 @@ GPL_NOTICE = (
 RENAME_EMPTY_EDIT_WARNING = (
     "Official LSPServer may return empty or null rename edits (e.g. {'documentChanges': null}) "
     "when parameter/return types fail to resolve (missing dependencies or macro errors) or due to "
-    "upstream limitations. serena-cangjie raises SolidLSPException on 0-edit renames instead of "
-    "succeeding silently; still verify replaced occurrence counts on disk and run 'cjpm build'."
+    "upstream limitations. serena-cangjie raises SolidLSPException on 0-edit renames only (it does "
+    "not detect partial edits); still verify replaced occurrence counts on disk and run 'cjpm build'."
 )
 
 INDEX_SYNC_WARNING = (
     "Official LSPServer ignores workspace/didChangeWatchedFiles for files previously opened via "
     "didOpen/didClose and does not index newly created files from watched notifications alone. "
     "serena-cangjie automatically pushes full-text didOpen/didChange/didSave/didClose syncs for "
-    "changed/created .cj files detected via (mtime_ns, size, inode); after large external edits "
-    "with identical stat metadata or long batch sessions, restart the LS session and verify with 'cjpm build'."
+    "changed/created .cj files detected via (mtime_ns, size, inode); files currently open in "
+    "open_file_buffers are deferred until closed, and same-length in-place overwrites within a "
+    "coarse filesystem timestamp tick may share identical stat metadata. In those cases or long "
+    "batch sessions, restart the LS session and verify with 'cjpm build'."
 )
 
 

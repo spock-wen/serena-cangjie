@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from overrides import override
+from solidlsp import ls_types
 from solidlsp.dependency_provider import LanguageServerDependencyProvider
 from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer
 from solidlsp.ls_config import (
@@ -108,12 +109,23 @@ class CangjieLanguageServer(SolidLanguageServer):
             self._backend.notify_files_created(relative_file_paths)  # type: ignore[union-attr]
 
     @override
+    def request_full_symbol_tree(
+        self,
+        within_relative_path: str | None = None,
+    ) -> list[ls_types.UnifiedSymbolInformation]:
+        if self._backend.kind == "lspserver":
+            self._backend.sync_file_system_changes()  # type: ignore[union-attr]
+            with self._backend._suppress_file_sync():  # type: ignore[union-attr]
+                return super().request_full_symbol_tree(within_relative_path=within_relative_path)
+        return super().request_full_symbol_tree(within_relative_path=within_relative_path)
+
+    @override
     def request_document_symbols(
         self,
         relative_file_path: str,
         file_buffer: LSPFileBuffer | None = None,
     ) -> DocumentSymbols:
-        if self._backend.kind == "lspserver":
+        if self._backend.kind == "lspserver" and file_buffer is None:
             self._backend.sync_file_system_changes()  # type: ignore[union-attr]
         return super().request_document_symbols(relative_file_path, file_buffer=file_buffer)
 
@@ -154,14 +166,20 @@ class CangjieLanguageServer(SolidLanguageServer):
         )
         old_name: str | None = None
         diagnostic_summary = ""
+        diag_gen_before: int | None = None
         with open_ctx:
+            if self._backend.kind == "lspserver":
+                diag_gen_before = self._backend.get_diagnostics_generation(relative_file_path)  # type: ignore[union-attr]
             edit = super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
             if self._backend.kind == "lspserver":
                 edit = self._backend.augment_rename_edit(relative_file_path, line, column, new_name, edit)  # type: ignore[union-attr]
                 if count_workspace_edit_changes(edit) == 0:
                     old_name = self._backend.read_symbol_name_at(relative_file_path, line, column)  # type: ignore[union-attr]
                     diagnostic_summary = self._backend.describe_rename_diagnostics(
-                        relative_file_path, line, wait_timeout=0.5
+                        relative_file_path,
+                        line,
+                        after_generation=diag_gen_before,
+                        wait_timeout=0.5,
                     )  # type: ignore[union-attr]
         return ensure_non_empty_rename_edit(
             edit,

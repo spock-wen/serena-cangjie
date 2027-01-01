@@ -704,7 +704,7 @@ def _is_top_level_root_symbol(doc_symbols: Any, def_line: int, def_col: int) -> 
 
 
 def count_workspace_edit_changes(edit: Any) -> int:
-    """Count concrete TextEdits and resource operations inside an LSP WorkspaceEdit."""
+    """Count valid TextEdits and resource operations inside an LSP WorkspaceEdit."""
     if not isinstance(edit, Mapping):
         return 0
     total = 0
@@ -715,19 +715,37 @@ def count_workspace_edit_changes(edit: Any) -> int:
                 continue
             edits_list = entry.get("edits")
             if isinstance(edits_list, list):
-                total += len(edits_list)
-            elif entry.get("kind") in ("create", "rename", "delete"):
-                total += 1
-        return total
+                td = entry.get("textDocument")
+                if isinstance(td, Mapping) and isinstance(td.get("uri"), str) and td["uri"]:
+                    total += sum(1 for te in edits_list if _extract_edit_span(te) is not None)
+                continue
+            kind = entry.get("kind")
+            if kind in ("create", "delete"):
+                if isinstance(entry.get("uri"), str) and entry["uri"]:
+                    total += 1
+            elif kind == "rename":
+                old_uri = entry.get("oldUri")
+                new_uri = entry.get("newUri")
+                if isinstance(old_uri, str) and old_uri and isinstance(new_uri, str) and new_uri:
+                    total += 1
+        if total > 0:
+            return total
     changes = edit.get("changes")
     if isinstance(changes, Mapping):
-        for edits_list in changes.values():
-            if isinstance(edits_list, list):
-                total += len(edits_list)
+        for uri, edits_list in changes.items():
+            if not isinstance(uri, str) or not uri or not isinstance(edits_list, list):
+                continue
+            total += sum(1 for te in edits_list if _extract_edit_span(te) is not None)
     return total
 
 
-def _format_diagnostic_summary(diags: list[dict[str, Any]], target_line: int, *, limit: int = 3) -> str:
+def _format_diagnostic_summary(
+    diags: list[dict[str, Any]],
+    target_line: int,
+    *,
+    limit: int = 3,
+    cached: bool = False,
+) -> str:
     errors = [d for d in diags if isinstance(d, dict) and d.get("severity") == 1]
     if not errors:
         return ""
@@ -752,7 +770,8 @@ def _format_diagnostic_summary(diags: list[dict[str, Any]], target_line: int, *,
         if len(msg) > 120:
             msg = msg[:117] + "..."
         parts.append(f"{loc}{code_str}: {msg}")
-    return f"file has {len(errors)} error diagnostic(s) (e.g. {'; '.join(parts)})"
+    prefix = "cached diagnostics (no fresh publication received): " if cached else ""
+    return f"{prefix}file has {len(errors)} error diagnostic(s) (e.g. {'; '.join(parts)})"
 
 
 def ensure_non_empty_rename_edit(
@@ -820,10 +839,12 @@ class OfficialLspServerBackend:
         self._diagnostics_lock = threading.Lock()
         self._diagnostics_cond = threading.Condition(self._diagnostics_lock)
         self._diagnostics_by_file: dict[str, list[dict[str, Any]]] = {}
+        self._diagnostics_gen: dict[str, int] = {}
         self._watched_file_stats: dict[str, tuple[int, int, int, str]] | None = None
         self._doc_versions: dict[str, int] = {}
         self._sync_lock = threading.Lock()
-        self._sync_depth = 0
+        self._sync_exec_lock = threading.Lock()
+        self._sync_local = threading.local()
 
         if not ls.config.is_project_trusted:
             log.warning(MACRO_SECURITY_WARNING)
@@ -1142,11 +1163,12 @@ class OfficialLspServerBackend:
         self._file_scan_cache.clear()
         with self._diagnostics_cond:
             self._diagnostics_by_file.clear()
+            self._diagnostics_gen.clear()
             self._diagnostics_cond.notify_all()
         with self._sync_lock:
             self._watched_file_stats = None
             self._doc_versions.clear()
-            self._sync_depth = 0
+        self._sync_local.depth = 0
 
         def _noop(_params: Any) -> None:
             return None
@@ -1212,18 +1234,69 @@ class OfficialLspServerBackend:
                     "LSPServer did not complete initial indexing progress within %.1fs; proceeding anyway",
                     wait_timeout,
                 )
+        baseline = self._collect_watched_cj_stats()
         with self._sync_lock:
-            self._watched_file_stats = self._collect_watched_cj_stats()
+            self._watched_file_stats = baseline
+
+    def _get_thread_sync_depth(self) -> int:
+        return int(getattr(self._sync_local, "depth", 0))
 
     @contextlib.contextmanager
     def _suppress_file_sync(self) -> Iterator[None]:
-        with self._sync_lock:
-            self._sync_depth += 1
+        self._sync_local.depth = self._get_thread_sync_depth() + 1
         try:
             yield
         finally:
-            with self._sync_lock:
-                self._sync_depth = max(0, self._sync_depth - 1)
+            self._sync_local.depth = max(0, self._get_thread_sync_depth() - 1)
+
+    def _admit_watched_cj_path(
+        self,
+        raw_path: str | Path,
+        *,
+        repo_root_str: str,
+        repo_root_cmp: str,
+        check_lexical_ignore: bool = False,
+    ) -> tuple[str, str] | None:
+        raw_str = str(raw_path)
+        if not raw_str.endswith(".cj"):
+            return None
+        if check_lexical_ignore:
+            lex_abs = _norm_resolved_str(os.path.normpath(raw_str))
+            lex_cmp = lex_abs.casefold() if self._case_insensitive else lex_abs
+            lex_rel_parts = _relative_parts_from_resolved(lex_abs, lex_cmp, repo_root_str, repo_root_cmp)
+            if lex_rel_parts is not None:
+                if any(part.startswith(".") or self._ls.is_ignored_dirname(part) for part in lex_rel_parts[:-1]):
+                    return None
+                if lex_rel_parts and self._safe_is_ignored_path("/".join(lex_rel_parts)):
+                    return None
+
+        cand_path = Path(raw_path)
+        if cand_path.is_symlink():
+            cand_abs = _norm_resolved_str(str(cand_path.resolve(strict=False)))
+        else:
+            cand_abs = _norm_resolved_str(_resolve_abs_path_str(raw_path))
+        if not cand_abs.endswith(".cj"):
+            return None
+
+        matched = self._match_allowed_root(cand_abs)
+        if matched is None:
+            return None
+        _allowed_root, allowed_rel_parts = matched
+        if not allowed_rel_parts:
+            return None
+        if any(part.startswith(".") or self._ls.is_ignored_dirname(part) for part in allowed_rel_parts[:-1]):
+            return None
+
+        norm_abs = cand_abs.casefold() if self._case_insensitive else cand_abs
+        in_repo = _relative_parts_from_resolved(cand_abs, norm_abs, repo_root_str, repo_root_cmp) is not None
+        if in_repo:
+            try:
+                rel_to_repo = os.path.relpath(cand_abs, repo_root_str).replace("\\", "/")
+            except ValueError:
+                rel_to_repo = cand_abs
+            if self._safe_is_ignored_path(rel_to_repo):
+                return None
+        return norm_abs, cand_abs
 
     def _collect_watched_cj_stats(self) -> dict[str, tuple[int, int, int, str]]:
         repo_root_str = _norm_resolved_str(_resolve_abs_path_str(self._ls.repository_root_path))
@@ -1255,22 +1328,17 @@ class OfficialLspServerBackend:
                     if not filename.endswith(".cj"):
                         continue
                     file_path = cur_dir / filename
-                    if file_path.is_symlink():
-                        resolved_path = file_path.resolve(strict=False)
-                        cand_abs = _norm_resolved_str(str(resolved_path))
-                    else:
-                        cand_abs = _norm_resolved_str(str(file_path))
-                    norm_abs = cand_abs.casefold() if self._case_insensitive else cand_abs
+                    admitted = self._admit_watched_cj_path(
+                        file_path,
+                        repo_root_str=repo_root_str,
+                        repo_root_cmp=repo_root_cmp,
+                        check_lexical_ignore=file_path.is_symlink(),
+                    )
+                    if admitted is None:
+                        continue
+                    norm_abs, cand_abs = admitted
                     if norm_abs in stats:
                         continue
-                    in_repo = _relative_parts_from_resolved(cand_abs, norm_abs, repo_root_str, repo_root_cmp) is not None
-                    if in_repo:
-                        try:
-                            rel_to_repo = os.path.relpath(cand_abs, repo_root_str).replace("\\", "/")
-                        except ValueError:
-                            rel_to_repo = cand_abs
-                        if self._safe_is_ignored_path(rel_to_repo):
-                            continue
                     try:
                         st = os.stat(cand_abs)
                     except OSError:
@@ -1291,130 +1359,172 @@ class OfficialLspServerBackend:
                 open_keys.add(_norm_abs_key(abs_path, case_insensitive=self._case_insensitive))
         return open_keys
 
-    def _sync_single_file_full_text(self, uri: str, abs_path: str) -> None:
+    def _sync_single_file_full_text(self, norm_key: str, uri: str, abs_path: str) -> bool:
         """Push full text via didOpen -> didChange -> didSave -> didClose.
 
+        Returns True only when the file was read and all four notifications succeeded.
         Official SDK 1.2.1 LSPServer ignores workspace/didChangeWatchedFiles for files that
         have already been opened via didOpen/didClose in the same session, and does not
         refresh its index on didOpen+didClose alone or on didChangeWatchedFiles(Created).
         """
+        encoding = getattr(self._ls, "_encoding", "utf-8") or "utf-8"
         try:
-            text = Path(abs_path).read_text(encoding="utf-8")
+            text = Path(abs_path).read_text(encoding=encoding)
         except (OSError, UnicodeDecodeError) as exc:
             log.debug("Skipping file sync for unreadable path %s: %s", abs_path, exc)
-            return
+            return False
         with self._sync_lock:
-            v_open = self._doc_versions.get(uri, 0) + 1
+            v_open = self._doc_versions.get(norm_key, 0) + 1
             v_change = v_open + 1
-            self._doc_versions[uri] = v_change
+            self._doc_versions[norm_key] = v_change
         notify = self._ls.server.notify
-        notify.did_open_text_document(
-            {
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": self.language_id,
-                    "version": v_open,
-                    "text": text,
+        opened = False
+        try:
+            notify.did_open_text_document(
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": self.language_id,
+                        "version": v_open,
+                        "text": text,
+                    }
                 }
-            }
-        )
-        notify.did_change_text_document(
-            {
-                "textDocument": {
-                    "uri": uri,
-                    "version": v_change,
-                },
-                "contentChanges": [{"text": text}],
-            }
-        )
-        notify.did_save_text_document({"textDocument": {"uri": uri}})
-        notify.did_close_text_document({"textDocument": {"uri": uri}})
+            )
+            opened = True
+            notify.did_change_text_document(
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "version": v_change,
+                    },
+                    "contentChanges": [{"text": text}],
+                }
+            )
+            notify.did_save_text_document({"textDocument": {"uri": uri}})
+            notify.did_close_text_document({"textDocument": {"uri": uri}})
+            opened = False
+            return True
+        except Exception as exc:
+            if _is_server_terminated_error(self._ls, exc):
+                raise
+            log.warning("Failed to push full-text sync for %s: %s", abs_path, exc)
+            return False
+        finally:
+            if opened:
+                try:
+                    notify.did_close_text_document({"textDocument": {"uri": uri}})
+                except Exception:
+                    pass
 
     def sync_file_system_changes(self, *, extra_created: Sequence[str] = ()) -> int:
         """Detect external .cj changes on disk and synchronize official LSPServer state."""
-        if not _is_ls_alive(self._ls):
+        if not _is_ls_alive(self._ls) or self._get_thread_sync_depth() > 0:
             return 0
-        with self._sync_lock:
-            if self._sync_depth > 0:
+        with self._sync_exec_lock:
+            if not _is_ls_alive(self._ls) or self._get_thread_sync_depth() > 0:
                 return 0
-            previous = self._watched_file_stats
-
-        current = self._collect_watched_cj_stats()
-        if previous is None:
             with self._sync_lock:
-                self._watched_file_stats = current
-            if not extra_created:
+                previous = self._watched_file_stats
+
+            repo_root_str = _norm_resolved_str(_resolve_abs_path_str(self._ls.repository_root_path))
+            repo_root_cmp = repo_root_str.casefold() if self._case_insensitive else repo_root_str
+            current = self._collect_watched_cj_stats()
+            if previous is None:
+                if not extra_created:
+                    with self._sync_lock:
+                        self._watched_file_stats = current
+                    return 0
+                previous = dict(current)
+
+            open_keys = self._get_open_buffer_keys()
+            events: list[tuple[int, str, str, str, tuple[int, int, int, str] | None]] = []
+            seen_event_keys: set[str] = set()
+            committed_snapshot = dict(previous)
+
+            for key, cur_entry in current.items():
+                prev_entry = previous.get(key)
+                if prev_entry is None:
+                    if key in open_keys:
+                        continue
+                    events.append((1, key, cur_entry[3], path_to_file_uri(cur_entry[3]), cur_entry))
+                    seen_event_keys.add(key)
+                elif cur_entry[:3] != prev_entry[:3]:
+                    if key in open_keys:
+                        continue
+                    events.append((2, key, cur_entry[3], path_to_file_uri(cur_entry[3]), cur_entry))
+                    seen_event_keys.add(key)
+
+            for key, prev_entry in previous.items():
+                if key not in current:
+                    if key in open_keys:
+                        continue
+                    events.append((3, key, prev_entry[3], path_to_file_uri(prev_entry[3]), None))
+                    seen_event_keys.add(key)
+
+            for rel_path in extra_created:
+                if not isinstance(rel_path, str) or not rel_path:
+                    continue
+                candidate = Path(rel_path) if os.path.isabs(rel_path) else Path(self._ls.repository_root_path, rel_path)
+                admitted = self._admit_watched_cj_path(
+                    candidate,
+                    repo_root_str=repo_root_str,
+                    repo_root_cmp=repo_root_cmp,
+                    check_lexical_ignore=True,
+                )
+                if admitted is None:
+                    continue
+                key, abs_p = admitted
+                if key in seen_event_keys or key in open_keys or not os.path.isfile(abs_p):
+                    continue
+                try:
+                    st = os.stat(abs_p)
+                except OSError:
+                    continue
+                stat_entry = (st.st_mtime_ns, st.st_size, st.st_ino, abs_p)
+                committed_snapshot.pop(key, None)
+                events.append((1, key, abs_p, path_to_file_uri(abs_p), stat_entry))
+                seen_event_keys.add(key)
+
+            if not events:
+                with self._sync_lock:
+                    self._watched_file_stats = committed_snapshot
                 return 0
-            previous = current
 
-        open_keys = self._get_open_buffer_keys()
-        events: list[tuple[int, str, str, str]] = []  # (change_type, norm_key, abs_path, uri)
-        seen_event_keys: set[str] = set()
-        next_snapshot = dict(current)
-
-        for key, cur_entry in current.items():
-            prev_entry = previous.get(key)
-            if prev_entry is None:
-                if key in open_keys:
-                    next_snapshot.pop(key, None)
-                    continue
-                events.append((1, key, cur_entry[3], path_to_file_uri(cur_entry[3])))
-                seen_event_keys.add(key)
-            elif cur_entry[:3] != prev_entry[:3]:
-                if key in open_keys:
-                    next_snapshot[key] = prev_entry
-                    continue
-                events.append((2, key, cur_entry[3], path_to_file_uri(cur_entry[3])))
-                seen_event_keys.add(key)
-
-        for key, prev_entry in previous.items():
-            if key not in current:
-                if key in open_keys:
-                    next_snapshot[key] = prev_entry
-                    continue
-                events.append((3, key, prev_entry[3], path_to_file_uri(prev_entry[3])))
-                seen_event_keys.add(key)
-
-        for rel_path in extra_created:
-            if not isinstance(rel_path, str) or not rel_path:
-                continue
-            abs_p = _norm_resolved_str(_resolve_abs_path_str(os.path.join(self._ls.repository_root_path, rel_path)))
-            key = abs_p.casefold() if self._case_insensitive else abs_p
-            if key in seen_event_keys or key in open_keys or not os.path.isfile(abs_p):
-                continue
-            events.append((1, key, abs_p, path_to_file_uri(abs_p)))
-            seen_event_keys.add(key)
-            try:
-                st = os.stat(abs_p)
-                next_snapshot[key] = (st.st_mtime_ns, st.st_size, st.st_ino, abs_p)
-            except OSError:
-                pass
-
-        with self._sync_lock:
-            self._watched_file_stats = next_snapshot
-
-        if not events:
-            return 0
-
-        for _ctype, key, _abs_p, _uri in events:
-            self._file_scan_cache.pop(key, None)
-
-        deleted_changes = [{"uri": uri, "type": ctype} for ctype, _key, _abs_p, uri in events if ctype == 3]
-        try:
+            synced_count = 0
             # Push full-text document cycles for Created/Changed files without preceding them
             # with a batched workspace/didChangeWatchedFiles notification: on SDK 1.2.1 LSPServer,
             # mixing Changed (on a previously opened file) and Created in one watched batch can
             # cause the newly created file to be dropped from cross-file references.
-            for ctype, _key, abs_p, uri in events:
-                if ctype in (1, 2):
-                    self._sync_single_file_full_text(uri, abs_p)
-            if deleted_changes:
-                self._ls.server.notify.did_change_watched_files({"changes": deleted_changes})
-        except Exception as exc:
-            if _is_server_terminated_error(self._ls, exc):
-                raise
-            log.warning("Failed to synchronize watched file changes with LSPServer: %s", exc)
-        return len(events)
+            for ctype, key, abs_p, uri, stat_entry in events:
+                if ctype in (1, 2) and stat_entry is not None:
+                    if self._sync_single_file_full_text(key, uri, abs_p):
+                        committed_snapshot[key] = stat_entry
+                        self._file_scan_cache.pop(key, None)
+                        synced_count += 1
+
+            deleted_events = [(key, uri) for ctype, key, _abs_p, uri, _st in events if ctype == 3]
+            if deleted_events:
+                deleted_changes = [{"uri": uri, "type": 3} for _key, uri in deleted_events]
+                try:
+                    self._ls.server.notify.did_change_watched_files({"changes": deleted_changes})
+                except Exception as exc:
+                    if _is_server_terminated_error(self._ls, exc):
+                        raise
+                    log.warning("Failed to send deleted file notifications to LSPServer: %s", exc)
+                else:
+                    for key, _uri in deleted_events:
+                        committed_snapshot.pop(key, None)
+                        self._file_scan_cache.pop(key, None)
+                        with self._sync_lock:
+                            self._doc_versions.pop(key, None)
+                        with self._diagnostics_cond:
+                            self._diagnostics_by_file.pop(key, None)
+                            self._diagnostics_gen.pop(key, None)
+                    synced_count += len(deleted_events)
+
+            with self._sync_lock:
+                self._watched_file_stats = committed_snapshot
+            return synced_count
 
     def notify_files_created(self, relative_file_paths: Sequence[str]) -> None:
         self.sync_file_system_changes(extra_created=relative_file_paths)
@@ -1431,11 +1541,15 @@ class OfficialLspServerBackend:
             return
         key = _norm_abs_key(abs_path, case_insensitive=self._case_insensitive)
         with self._diagnostics_cond:
-            if diags:
-                self._diagnostics_by_file[key] = [d for d in diags if isinstance(d, dict)]
-            else:
-                self._diagnostics_by_file.pop(key, None)
+            self._diagnostics_by_file[key] = [d for d in diags if isinstance(d, dict)]
+            self._diagnostics_gen[key] = self._diagnostics_gen.get(key, 0) + 1
             self._diagnostics_cond.notify_all()
+
+    def get_diagnostics_generation(self, relative_file_path: str) -> int:
+        abs_path = _resolve_abs_path_str(os.path.join(self._ls.repository_root_path, relative_file_path))
+        key = _norm_abs_key(abs_path, case_insensitive=self._case_insensitive)
+        with self._diagnostics_cond:
+            return self._diagnostics_gen.get(key, 0)
 
     def read_symbol_name_at(self, relative_file_path: str, line: int, column: int) -> str | None:
         open_map = self._get_open_buffer_map()
@@ -1447,19 +1561,33 @@ class OfficialLspServerBackend:
         relative_file_path: str,
         line: int,
         *,
+        after_generation: int | None = None,
         wait_timeout: float = 0.0,
     ) -> str:
         abs_path = _resolve_abs_path_str(os.path.join(self._ls.repository_root_path, relative_file_path))
         key = _norm_abs_key(abs_path, case_insensitive=self._case_insensitive)
         deadline = time.monotonic() + max(0.0, wait_timeout)
         with self._diagnostics_cond:
-            while key not in self._diagnostics_by_file and wait_timeout > 0.0 and _is_ls_alive(self._ls):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._diagnostics_cond.wait(timeout=remaining)
+            if after_generation is not None:
+                while (
+                    self._diagnostics_gen.get(key, 0) <= after_generation
+                    and wait_timeout > 0.0
+                    and _is_ls_alive(self._ls)
+                ):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._diagnostics_cond.wait(timeout=remaining)
+                is_cached = self._diagnostics_gen.get(key, 0) <= after_generation
+            else:
+                while key not in self._diagnostics_by_file and wait_timeout > 0.0 and _is_ls_alive(self._ls):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._diagnostics_cond.wait(timeout=remaining)
+                is_cached = False
             diags = list(self._diagnostics_by_file.get(key, ()))
-        return _format_diagnostic_summary(diags, line)
+        return _format_diagnostic_summary(diags, line, cached=is_cached)
 
     def _get_open_buffer_map(self) -> dict[str, tuple[str, str]]:
         """Return ``{norm_abs_key: (abs_path, contents)}`` for in-memory SolidLSP buffers."""
