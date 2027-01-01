@@ -1040,3 +1040,462 @@ public func buildSeed(seed: Wp): Int64 {
 
     b2 = subprocess.run([cjpm_bin, "build"], cwd=proj, env=cjpm_env, capture_output=True, text=True, check=False)
     assert b2.returncode == 0, f"cjpm build failed after alias rename:\nstdout={b2.stdout}\nstderr={b2.stderr}"
+
+
+def _apply_workspace_edit_to_disk(edit: dict) -> int:
+    """Apply a WorkspaceEdit (documentChanges or changes) with UTF-16 ranges directly to disk."""
+    from serena_cangjie.lspserver import _u16_col_to_char_idx
+    from serena_cangjie.project import abs_path_from_uri
+
+    by_path: dict[Path, list[dict]] = {}
+    if isinstance(edit.get("documentChanges"), list):
+        for entry in edit["documentChanges"]:
+            uri = entry["textDocument"]["uri"]
+            p = Path(abs_path_from_uri(uri))  # type: ignore[arg-type]
+            by_path.setdefault(p, []).extend(entry["edits"])
+    elif isinstance(edit.get("changes"), dict):
+        for uri, edits in edit["changes"].items():
+            p = Path(abs_path_from_uri(uri))  # type: ignore[arg-type]
+            by_path.setdefault(p, []).extend(edits)
+
+    applied = 0
+    for path, edits in by_path.items():
+        text = path.read_text(encoding="utf-8")
+        eol = "\r\n" if "\r\n" in text else "\n"
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        line_offsets: list[int] = []
+        pos = 0
+        for ln in lines:
+            line_offsets.append(pos)
+            pos += len(ln) + 1
+        norm = "\n".join(lines)
+        resolved_edits: list[tuple[int, int, str]] = []
+        for te in edits:
+            st, en = te["range"]["start"], te["range"]["end"]
+            s_off = line_offsets[st["line"]] + _u16_col_to_char_idx(lines[st["line"]], st["character"])
+            e_off = line_offsets[en["line"]] + _u16_col_to_char_idx(lines[en["line"]], en["character"])
+            resolved_edits.append((s_off, e_off, te["newText"]))
+        resolved_edits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for s_off, e_off, new_text in resolved_edits:
+            norm = norm[:s_off] + new_text + norm[e_off:]
+            applied += 1
+        if eol == "\r\n":
+            norm = norm.replace("\n", "\r\n")
+        path.write_text(norm, encoding="utf-8")
+    return applied
+
+
+def _make_multi_subdir_fixture(repo: Path) -> dict[str, Path]:
+    """Create a no-root-cjpm.toml repo mimicking yilu-xundian (shared + shared-test + entry)."""
+    shared = repo / "engine" / "shared"
+    shared_test = repo / "engine" / "shared-test"
+    entry = repo / "entry"
+    for rel in (
+        shared / "src" / "engine",
+        shared / "src" / "game",
+        shared_test / "src",
+        entry / "src" / "main" / "cangjie",
+    ):
+        rel.mkdir(parents=True, exist_ok=True)
+
+    (shared / "cjpm.toml").write_text(
+        """[package]
+  cjc-version = "1.2.1"
+  name = "yilu_zip"
+  output-type = "static"
+  src-dir = "src"
+  version = "0.1.0"
+""",
+        encoding="utf-8",
+    )
+    (shared_test / "cjpm.toml").write_text(
+        """[dependencies]
+  yilu_zip = { path = "../shared" }
+
+[package]
+  cjc-version = "1.2.1"
+  name = "yilu_zip_test"
+  output-type = "static"
+  src-dir = "src"
+  version = "0.1.0"
+""",
+        encoding="utf-8",
+    )
+    (entry / "cjpm.toml").write_text(
+        """[package]
+  cjc-version = "1.2.1"
+  name = "ohos_app_cangjie_entry"
+  output-type = "dynamic"
+  src-dir = "src/main/cangjie"
+  version = "0.1.0"
+
+[profile.build.combined]
+  ohos_app_cangjie_entry = "dynamic"
+""",
+        encoding="utf-8",
+    )
+
+    ffi_file = shared / "src" / "ffi.cj"
+    ffi_file.write_text(
+        """package yilu_zip
+
+import yilu_zip.engine.{Cell, Wall}
+
+public func rootCell(x: Int64, y: Int64): Int64 {
+    let c = Cell(x, y)
+    let _ = Wall(false)
+    return c.x + c.y
+}
+""",
+        encoding="utf-8",
+    )
+    cell_file = shared / "src" / "engine" / "cell.cj"
+    cell_file.write_text(
+        """package yilu_zip.engine
+
+public class Cell {
+    public let x: Int64
+    public let y: Int64
+
+    public init(x: Int64, y: Int64) {
+        this.x = x
+        this.y = y
+    }
+}
+
+public class Wall {
+    public let blocked: Bool
+
+    public init(blocked: Bool) {
+        this.blocked = blocked
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    level_file = shared / "src" / "game" / "level.cj"
+    level_file.write_text(
+        """package yilu_zip.game
+
+import yilu_zip.engine.{Cell, Wall}
+
+public func describeCell(c: Cell): Int64 {
+    let w = Wall(true)
+    return if (w.blocked) { c.x + c.y } else { 0 }
+}
+""",
+        encoding="utf-8",
+    )
+    patrol_file = shared / "src" / "game" / "patrol.cj"
+    patrol_file.write_text(
+        """package yilu_zip.game
+
+import yilu_zip.engine.{Cell, Wall}
+
+public func stepCell(c: Cell): Cell {
+    let _ = Wall(false)
+    return Cell(c.x + 1, c.y)
+}
+""",
+        encoding="utf-8",
+    )
+    test_file = shared_test / "src" / "cell_test.cj"
+    test_file.write_text(
+        """package yilu_zip_test
+
+import std.unittest.*
+import std.unittest.testmacro.*
+import yilu_zip.engine.*
+import yilu_zip.game.*
+
+public func checkType(c: Cell): Int64 {
+    return describeCell(stepCell(c))
+}
+
+@Test
+public class CellTests {
+    @TestCase
+    public func testCellStep() {
+        let c = Cell(1, 2)
+        @Expect(checkType(c), 4)
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    entry_file = entry / "src" / "main" / "cangjie" / "app.cj"
+    entry_file.write_text(
+        """package ohos_app_cangjie_entry
+
+public func entryPing(): Int64 {
+    return 1
+}
+""",
+        encoding="utf-8",
+    )
+
+    return {
+        "repo": repo,
+        "shared": shared,
+        "shared_test": shared_test,
+        "entry": entry,
+        "ffi": ffi_file,
+        "cell": cell_file,
+        "level": level_file,
+        "patrol": patrol_file,
+        "test": test_file,
+        "entry_file": entry_file,
+    }
+
+
+@pytest.mark.integration
+def test_real_lspserver_no_root_manifest_multi_subdir_repo(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from serena.code_editor import LanguageServerCodeEditor
+    from serena.config.serena_config import ProjectConfig, SerenaConfig
+    from serena.project import Project
+    from serena.symbol import LanguageServerSymbolRetriever
+
+    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolved = resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    assert resolved.sdk_root is not None
+
+    paths = _make_multi_subdir_fixture((tmp_path / "yilu_like").resolve())
+    repo = paths["repo"]
+    cjpm_env = build_lspserver_env(resolved.sdk_root, os.environ)
+    cjpm_bin = shutil.which("cjpm", path=cjpm_env.get("PATH"))
+    assert cjpm_bin is not None
+
+    b_pre = subprocess.run([cjpm_bin, "build"], cwd=paths["shared"], env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b_pre.returncode == 0, f"shared build failed:\n{b_pre.stdout}\n{b_pre.stderr}"
+    t_pre = subprocess.run([cjpm_bin, "test"], cwd=paths["shared_test"], env=cjpm_env, capture_output=True, text=True, check=False)
+    assert t_pre.returncode == 0, f"shared-test failed:\n{t_pre.stdout}\n{t_pre.stderr}"
+
+    before_pids = _list_lspserver_pids()
+    serena_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    proj_cfg = ProjectConfig.autogenerate(repo, serena_cfg, save_to_disk=False, interactive=False)
+    project = Project(project_root=str(repo), project_config=proj_cfg, serena_config=serena_cfg)
+    project.create_language_server_manager()
+    try:
+        cell_rel = "engine/shared/src/engine/cell.cj"
+        level_rel = "engine/shared/src/game/level.cj"
+        patrol_rel = "engine/shared/src/game/patrol.cj"
+        ls = project.get_language_server_manager_or_raise().get_language_server(cell_rel)
+
+        # Cross-package definition from brace import in level.cj -> cell.cj
+        defs = ls.request_definition(level_rel, 2, 24)
+        assert defs, "Expected definition from git root for Cell brace import"
+        assert defs[0]["relativePath"].replace(os.sep, "/") == cell_rel
+
+        # References from cell.cj declaration hit brace imports and test usage across subprojects
+        refs = ls.request_references(cell_rel, 2, 13)
+        ref_pos = {
+            (r["relativePath"].replace(os.sep, "/"), r["range"]["start"]["line"], r["range"]["start"]["character"])
+            for r in refs
+        }
+        assert (level_rel, 2, 24) in ref_pos
+        assert (patrol_rel, 2, 24) in ref_pos
+        assert ("engine/shared-test/src/cell_test.cj", 7, 25) in ref_pos
+
+        editor = LanguageServerCodeEditor(LanguageServerSymbolRetriever(project))
+        msg = editor.rename_symbol("Cell", cell_rel, "GridCell")
+        assert "GridCell" in msg
+    finally:
+        project.shutdown()
+
+    leaked = _list_lspserver_pids() - before_pids
+    assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
+
+    for key in ("ffi", "cell", "level", "patrol", "test"):
+        assert not _find_occurrences(paths[key], "Cell"), f"Leftover Cell in {paths[key]}"
+        assert _find_occurrences(paths[key], "GridCell"), f"Missing GridCell in {paths[key]}"
+
+    b_post = subprocess.run([cjpm_bin, "build"], cwd=paths["shared"], env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b_post.returncode == 0, f"shared build failed after rename:\n{b_post.stdout}\n{b_post.stderr}"
+    t_post = subprocess.run([cjpm_bin, "test"], cwd=paths["shared_test"], env=cjpm_env, capture_output=True, text=True, check=False)
+    assert t_post.returncode == 0, f"shared-test failed after rename:\n{t_post.stdout}\n{t_post.stderr}"
+
+
+@pytest.mark.integration
+def test_real_lspserver_external_path_dep_refs_and_rename(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from solidlsp import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID
+    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.project import path_to_file_uri
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolved = resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    assert resolved.sdk_root is not None
+
+    paths = _make_multi_subdir_fixture((tmp_path / "ext_dep_repo").resolve())
+    shared_test = paths["shared_test"]
+    cjpm_env = build_lspserver_env(resolved.sdk_root, os.environ)
+    cjpm_bin = shutil.which("cjpm", path=cjpm_env.get("PATH"))
+    assert cjpm_bin is not None
+
+    b_pre = subprocess.run([cjpm_bin, "build"], cwd=paths["shared"], env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b_pre.returncode == 0, f"shared build failed:\n{b_pre.stdout}\n{b_pre.stderr}"
+    t_pre = subprocess.run([cjpm_bin, "test"], cwd=shared_test, env=cjpm_env, capture_output=True, text=True, check=False)
+    assert t_pre.returncode == 0, f"shared-test failed:\n{t_pre.stdout}\n{t_pre.stderr}"
+
+    before_pids = _list_lspserver_pids()
+    ls_cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp_ext"),
+        project_data_path=str(tmp_path / "proj_data_ext"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver"}},
+    )
+    ls = SolidLanguageServer.create(ls_cfg, str(shared_test), timeout=60.0, solidlsp_settings=settings)
+    ls.start()
+    try:
+        # Query from type-use site `c: Cell` in src/cell_test.cj:7:25 (inside shared-test).
+        refs = ls.request_references("src/cell_test.cj", 7, 25)
+        ref_pos = {
+            (r["relativePath"].replace(os.sep, "/"), r["range"]["start"]["line"], r["range"]["start"]["character"])
+            for r in refs
+        }
+        assert ("../shared/src/game/level.cj", 2, 24) in ref_pos, f"Missing level.cj brace import: {sorted(ref_pos)}"
+        assert ("../shared/src/game/patrol.cj", 2, 24) in ref_pos, f"Missing patrol.cj brace import: {sorted(ref_pos)}"
+
+        # Check uri/absolutePath/relativePath fields on the augmented external ref.
+        level_imp = next(r for r in refs if r["relativePath"].replace(os.sep, "/") == "../shared/src/game/level.cj" and r["range"]["start"]["line"] == 2)
+        assert level_imp["uri"] == path_to_file_uri(paths["level"])
+        assert level_imp["absolutePath"] == str(paths["level"])
+
+        edit = ls.request_rename_symbol_edit("src/cell_test.cj", 7, 25, "GridCell")
+        assert edit is not None
+        applied = _apply_workspace_edit_to_disk(edit)
+        assert applied >= 9
+    finally:
+        ls.stop()
+
+    leaked = _list_lspserver_pids() - before_pids
+    assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
+
+    for key in ("ffi", "cell", "level", "patrol", "test"):
+        assert not _find_occurrences(paths[key], "Cell"), f"Leftover Cell in {paths[key]}:\n{paths[key].read_text()}"
+        assert _find_occurrences(paths[key], "GridCell"), f"Missing GridCell in {paths[key]}"
+
+    b_post = subprocess.run([cjpm_bin, "build"], cwd=paths["shared"], env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b_post.returncode == 0, f"shared build failed after cross-module rename:\n{b_post.stdout}\n{b_post.stderr}"
+    t_post = subprocess.run([cjpm_bin, "test"], cwd=shared_test, env=cjpm_env, capture_output=True, text=True, check=False)
+    assert t_post.returncode == 0, f"shared-test failed after cross-module rename:\n{t_post.stdout}\n{t_post.stderr}"
+
+
+@pytest.mark.integration
+def test_real_lspserver_symlink_project_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from serena.code_editor import LanguageServerCodeEditor
+    from serena.config.serena_config import SerenaConfig
+    from serena.project import Project
+    from serena.symbol import LanguageServerSymbolRetriever
+    from solidlsp import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID
+    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+
+    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
+        monkeypatch.delenv(var, raising=False)
+
+    try:
+        resolved = resolve_backend(backend="lspserver")
+    except FileNotFoundError:
+        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    assert resolved.sdk_root is not None
+
+    real_dir = (tmp_path / "real_sym_proj").resolve()
+    (real_dir / "src" / "model").mkdir(parents=True)
+    (real_dir / "src" / "app").mkdir(parents=True)
+    (real_dir / "cjpm.toml").write_text(
+        """[package]
+  cjc-version = "1.2.1"
+  name = "symdemo"
+  output-type = "executable"
+  src-dir = "src"
+  version = "0.1.0"
+""",
+        encoding="utf-8",
+    )
+    model_file = real_dir / "src" / "model" / "cell.cj"
+    model_file.write_text("package symdemo.model\n\npublic class Cell {}\n", encoding="utf-8")
+    app_file = real_dir / "src" / "app" / "use.cj"
+    app_file.write_text(
+        "package symdemo.app\n\nimport symdemo.model.{Cell}\n\npublic func make(): Cell { return Cell() }\n",
+        encoding="utf-8",
+    )
+    (real_dir / "src" / "main.cj").write_text(
+        "package symdemo\n\nimport symdemo.app.make\n\nmain(): Int64 { let _ = make(); return 0 }\n",
+        encoding="utf-8",
+    )
+
+    sym_dir = tmp_path / "link_to_proj"
+    sym_dir.symlink_to(real_dir)
+
+    cjpm_env = build_lspserver_env(resolved.sdk_root, os.environ)
+    cjpm_bin = shutil.which("cjpm", path=cjpm_env.get("PATH"))
+    assert cjpm_bin is not None
+    assert subprocess.run([cjpm_bin, "build"], cwd=real_dir, env=cjpm_env, check=False).returncode == 0
+
+    before_pids = _list_lspserver_pids()
+    ls_cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp_sym"),
+        project_data_path=str(tmp_path / "proj_data_sym"),
+        ls_specific_settings={"cangjie": {"backend": "lspserver"}},
+    )
+    ls = SolidLanguageServer.create(ls_cfg, str(sym_dir), timeout=60.0, solidlsp_settings=settings)
+    assert ls.repository_root_path == str(real_dir)
+    ls.start()
+    try:
+        defs = ls.request_definition("src/app/use.cj", 2, 22)
+        assert defs and defs[0]["relativePath"].replace(os.sep, "/") == "src/model/cell.cj"
+        refs = ls.request_references("src/model/cell.cj", 2, 13)
+        ref_pos = {
+            (r["relativePath"].replace(os.sep, "/"), r["range"]["start"]["line"], r["range"]["start"]["character"])
+            for r in refs
+        }
+        assert ("src/app/use.cj", 2, 22) in ref_pos
+        edit = ls.request_rename_symbol_edit("src/model/cell.cj", 2, 13, "Tile")
+        assert edit and edit.get("documentChanges")
+    finally:
+        ls.stop()
+
+    serena_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    project = Project.load(sym_dir, serena_cfg)
+    project.create_language_server_manager()
+    try:
+        editor = LanguageServerCodeEditor(LanguageServerSymbolRetriever(project))
+        msg = editor.rename_symbol("Cell", "src/model/cell.cj", "Tile")
+        assert "Tile" in msg
+    finally:
+        project.shutdown()
+
+    leaked = _list_lspserver_pids() - before_pids
+    assert not leaked, f"Orphan LSPServer processes leaked: {sorted(leaked)}"
+
+    assert not _find_occurrences(model_file, "Cell")
+    assert not _find_occurrences(app_file, "Cell")
+    assert _find_occurrences(app_file, "Tile")
+    b_post = subprocess.run([cjpm_bin, "build"], cwd=real_dir, env=cjpm_env, capture_output=True, text=True, check=False)
+    assert b_post.returncode == 0, f"build failed after symlink rename:\n{b_post.stdout}\n{b_post.stderr}"

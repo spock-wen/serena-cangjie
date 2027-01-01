@@ -1070,3 +1070,350 @@ def test_augment_rename_edit_filters_alias_mismatches_overlaps_and_empty_entries
         {"range": {"start": {"line": 4, "character": 23}, "end": {"line": 4, "character": 25}}, "newText": "Pt"},
         {"range": {"start": {"line": 5, "character": 12}, "end": {"line": 5, "character": 14}}, "newText": "Pt"},
     ]
+
+
+def test_case_insensitive_read_simulates_case_sensitive_fs_and_blocks_traversal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import path_to_file_uri
+
+    root = tmp_path.resolve() / "proj"
+    outside = tmp_path.resolve() / "outside"
+    (root / "src" / "Model").mkdir(parents=True)
+    (root / "src" / "UI").mkdir(parents=True)
+    outside.mkdir(parents=True)
+    wp_file = root / "src" / "Model" / "Wp.cj"
+    wp_file.write_text("package demo.model\npublic class Waypoint {}\n", encoding="utf-8")
+    widgets_file = root / "src" / "UI" / "Widgets.cj"
+    widgets_file.write_text(
+        "package demo.ui\nimport demo.model.Waypoint as Wp\nlet a = Waypoint()\n",
+        encoding="utf-8",
+    )
+    secret_file = outside / "Secret.cj"
+    secret_file.write_text("package secret\npublic class Secret {}\n", encoding="utf-8")
+    escape_link = root / "src" / "escape"
+    escape_link.symlink_to(outside)
+
+    # Simulate a strict case-sensitive OS filesystem (Linux) even when running on macOS APFS.
+    orig_read_text = Path.read_text
+
+    def _has_exact_case(path: Path) -> bool:
+        try:
+            rel = path.resolve(strict=False).relative_to(root)
+        except ValueError:
+            return True
+        cur = root
+        for part in rel.parts:
+            try:
+                entries = set(os.listdir(cur))
+            except OSError:
+                return False
+            if part not in entries:
+                return False
+            cur = cur / part
+        return True
+
+    def _strict_read_text(self: Path, *args, **kwargs):
+        if not _has_exact_case(self):
+            raise FileNotFoundError(str(self))
+        return orig_read_text(self, *args, **kwargs)
+
+    orig_exists = Path.exists
+
+    def _strict_exists(self: Path, *, follow_symlinks: bool = True) -> bool:
+        if not _has_exact_case(self):
+            return False
+        return orig_exists(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "read_text", _strict_read_text)
+    monkeypatch.setattr(Path, "exists", _strict_exists)
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    doc_syms = MagicMock()
+    doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [{"name": "Waypoint", "selectionRange": {"start": {"line": 1, "character": 13}}}],
+    )
+    fake_ls.request_document_symbols.return_value = doc_syms
+    fake_ls.request_definition.return_value = [
+        {"relativePath": "src/model/wp.cj", "range": {"start": {"line": 1, "character": 13}, "end": {"line": 1, "character": 21}}}
+    ]
+
+    backend_ci = OfficialLspServerBackend(fake_ls, resolved=MagicMock(), case_insensitive=True)
+    # Lowercased directory & filename must still resolve and return contents under case_insensitive=True.
+    assert "public class Waypoint" in (backend_ci._read_project_text("src/model/wp.cj", {}) or "")
+    # Traversal outside root and symlink escape inside root must both be refused.
+    assert backend_ci._read_project_text("../outside/secret.cj", {}) is None
+    assert backend_ci._read_project_text("src/escape/secret.cj", {}) is None
+    # End-to-end augment_rename_edit with lowercased URI also succeeds under simulated case-sensitive FS.
+    lower_widgets_uri = path_to_file_uri(root / "src" / "ui" / "widgets.cj")
+    res = backend_ci.augment_rename_edit(
+        "src/model/wp.cj",
+        1,
+        13,
+        "CheckPoint",
+        {
+            "documentChanges": [
+                {
+                    "textDocument": {"uri": lower_widgets_uri, "version": 1},
+                    "edits": [
+                        {"range": {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 16}}, "newText": "CheckPoint"}
+                    ],
+                }
+            ]
+        },
+    )
+    assert len(res["documentChanges"]) == 1
+    assert len(res["documentChanges"][0]["edits"]) == 2
+
+    # When case_insensitive=False, mismatched case must NOT match on the simulated case-sensitive FS.
+    backend_cs = OfficialLspServerBackend(fake_ls, resolved=MagicMock(), case_insensitive=False)
+    assert backend_cs._read_project_text("src/model/wp.cj", {}) is None
+
+
+def test_discover_subproject_manifests_aggregates_prunes_and_tolerates_errors(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    from serena_cangjie.project import build_project_init_options, path_to_file_uri
+
+    repo = tmp_path / "polyrepo"
+    shared = repo / "engine" / "shared"
+    shared_test = repo / "engine" / "shared-test"
+    entry = repo / "entry"
+    ws_dir = repo / "ws_sub"
+    ws_mem = ws_dir / "mem_a"
+    dup_dir = repo / "z_dup"
+    corrupt_dir = repo / "a_corrupt"
+    deep_ok = repo / "d1" / "d2" / "d3" / "d4" / "d5" / "d6"
+    too_deep = deep_ok / "d7"
+
+    for d in (shared, shared_test, entry, ws_mem, dup_dir, corrupt_dir, deep_ok, too_deep):
+        (d / "src").mkdir(parents=True)
+    # Skipped directories must never be discovered.
+    for skip in (".hidden", ".hvigor", "target", "build", "node_modules", "oh_modules", "dist", "out", "__pycache__", "venv", ".venv"):
+        skip_mod = repo / skip / "ignored_mod"
+        (skip_mod / "src").mkdir(parents=True)
+        (skip_mod / "cjpm.toml").write_text('[package]\nname = "should_skip"\n', encoding="utf-8")
+
+    # Symlink loop must not hang or duplicate discovery.
+    (repo / "engine" / "loop").symlink_to(repo / "engine")
+
+    (corrupt_dir / "cjpm.toml").write_text("[package\nbroken", encoding="utf-8")
+    (shared / "cjpm.toml").write_text(
+        '[package]\nname = "yilu_zip"\ncompile-option = "--cfg shared_cfg=1"\n',
+        encoding="utf-8",
+    )
+    (shared_test / "cjpm.toml").write_text(
+        '[package]\nname = "yilu_zip_test"\n[dependencies]\nyilu_zip = { path = "../shared" }\n',
+        encoding="utf-8",
+    )
+    (entry / "cjpm.toml").write_text(
+        '[package]\nname = "ohos_app_cangjie_entry"\nsrc-dir = "src/main/cangjie"\n'
+        '[profile.build.combined]\nohos_app_cangjie_entry = "dynamic"\n',
+        encoding="utf-8",
+    )
+    (ws_dir / "cjpm.toml").write_text(
+        '[workspace]\nmembers = ["mem_a"]\ncompile-option = "--cfg ws_cfg=on"\n',
+        encoding="utf-8",
+    )
+    (ws_mem / "cjpm.toml").write_text('[package]\nname = "ws_mem_a"\n', encoding="utf-8")
+    (dup_dir / "cjpm.toml").write_text('[package]\nname = "yilu_zip"\n', encoding="utf-8")
+    (deep_ok / "cjpm.toml").write_text('[package]\nname = "depth_six"\n', encoding="utf-8")
+    (too_deep / "cjpm.toml").write_text('[package]\nname = "depth_seven"\n', encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="serena_cangjie.project"):
+        opts = build_project_init_options(repo)
+
+    mm = opts["multiModuleOption"]
+    assert set(mm.keys()) == {
+        path_to_file_uri(shared),
+        path_to_file_uri(shared_test),
+        path_to_file_uri(entry),
+        path_to_file_uri(ws_mem),
+        path_to_file_uri(deep_ok),
+    }
+    assert mm[path_to_file_uri(shared_test)]["requires"] == {
+        "yilu_zip": {"path": path_to_file_uri(shared)}
+    }
+    assert mm[path_to_file_uri(entry)]["combined"] is True
+    assert mm[path_to_file_uri(entry)]["src_path"] == path_to_file_uri(entry / "src/main/cangjie")
+    assert opts["moduleConditionCompileOption"]["yilu_zip"] == {"shared_cfg": "1"}
+    assert opts["moduleConditionCompileOption"]["ws_mem_a"] == {"ws_cfg": "on"}
+    assert any("Failed to read/parse" in r.message for r in caplog.records)
+    assert any("duplicate module name 'yilu_zip'" in r.message for r in caplog.records)
+    assert not any("No cjpm.toml found" in r.message for r in caplog.records)
+
+
+def test_external_path_dep_lexical_check_refs_and_rename_modes(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import path_to_file_uri
+
+    base = tmp_path.resolve() / "repo"
+    shared = base / "engine" / "shared"
+    shared_test = base / "engine" / "shared-test"
+    (shared / "src" / "engine").mkdir(parents=True)
+    (shared / "src" / "game").mkdir(parents=True)
+    (shared_test / "src").mkdir(parents=True)
+
+    (shared / "cjpm.toml").write_text('[package]\nname = "yilu_zip"\n', encoding="utf-8")
+    (shared_test / "cjpm.toml").write_text(
+        '[package]\nname = "yilu_zip_test"\n[dependencies]\nyilu_zip = { path = "../shared" }\n',
+        encoding="utf-8",
+    )
+
+    cell_file = shared / "src" / "engine" / "cell.cj"
+    cell_file.write_text(
+        "package yilu_zip.engine\n\n"
+        "public class Cell {\n"
+        "    public init() {}\n"
+        "    public func member(): Int64 { return 0 }\n"
+        "}\n"
+        "private func hidden(): Int64 { return 1 }\n",
+        encoding="utf-8",
+    )
+    level_file = shared / "src" / "game" / "level.cj"
+    level_file.write_text(
+        "package yilu_zip.game\n\n"
+        "import yilu_zip.engine.{Cell, Wall}\n\n"
+        "public func makeCell(): Cell { return Cell() }\n",
+        encoding="utf-8",
+    )
+    helper_file = shared_test / "src" / "helpers.cj"
+    helper_file.write_text(
+        "package yilu_zip_test\n\n"
+        "import yilu_zip.engine.*\n\n"
+        "public func useCell(c: Cell): Cell { return c }\n",
+        encoding="utf-8",
+    )
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(shared_test)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(shared_test / rel)
+    fake_ls.request_document_symbols.side_effect = ValueError(
+        "Path is outside of configured workspaces."
+    )
+
+    def _def_top_level(rel: str, _line: int, _col: int):
+        return [
+            {
+                "uri": path_to_file_uri(cell_file),
+                "absolutePath": str(cell_file),
+                "relativePath": "../shared/src/engine/cell.cj",
+                "range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 17}},
+            }
+        ]
+
+    fake_ls.request_definition.side_effect = _def_top_level
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock(), case_insensitive=False)
+
+    # 1. augment_references finds brace import in ../shared without calling request_document_symbols.
+    refs = backend.augment_references("src/helpers.cj", 4, 23, [])
+    assert len(refs) == 1
+    assert refs[0]["uri"] == path_to_file_uri(level_file)
+    assert refs[0]["absolutePath"] == str(level_file)
+    assert refs[0]["relativePath"].replace(os.sep, "/") == "../shared/src/game/level.cj"
+    assert refs[0]["range"]["start"] == {"line": 2, "character": 24}
+    assert fake_ls.request_document_symbols.call_count == 0
+
+    # 2. Member method (brace depth > 0) and private top-level decl are rejected lexically.
+    fake_ls.request_definition.side_effect = lambda *_a: [
+        {
+            "absolutePath": str(cell_file),
+            "range": {"start": {"line": 4, "character": 16}, "end": {"line": 4, "character": 22}},
+        }
+    ]
+    assert backend.augment_references("src/helpers.cj", 4, 23, []) == []
+    fake_ls.request_definition.side_effect = lambda *_a: [
+        {
+            "absolutePath": str(cell_file),
+            "range": {"start": {"line": 6, "character": 13}, "end": {"line": 6, "character": 19}},
+        }
+    ]
+    assert backend.augment_references("src/helpers.cj", 4, 23, []) == []
+
+    # 3. Restore top-level def; verify both documentChanges and changes preserve unknown URIs
+    #    and merge external ../shared brace import edits.
+    fake_ls.request_definition.side_effect = _def_top_level
+    unknown_uri = "file:///completely/unknown/other.cj"
+    dc_edit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": path_to_file_uri(level_file), "version": 1},
+                "edits": [
+                    {"range": {"start": {"line": 4, "character": 24}, "end": {"line": 4, "character": 28}}, "newText": "GridCell"}
+                ],
+            },
+            {
+                "textDocument": {"uri": unknown_uri, "version": 1},
+                "edits": [
+                    {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "X"}
+                ],
+            },
+        ]
+    }
+    res_dc = backend.augment_rename_edit("src/helpers.cj", 4, 23, "GridCell", dc_edit)
+    dc_by_uri = {e["textDocument"]["uri"]: e["edits"] for e in res_dc["documentChanges"]}
+    assert unknown_uri in dc_by_uri
+    assert len(dc_by_uri[path_to_file_uri(level_file)]) == 2
+    assert dc_by_uri[path_to_file_uri(level_file)][0]["range"]["start"] == {"line": 2, "character": 24}
+
+    ch_edit = {
+        "changes": {
+            path_to_file_uri(level_file): [
+                {"range": {"start": {"line": 4, "character": 24}, "end": {"line": 4, "character": 28}}, "newText": "GridCell"}
+            ],
+            unknown_uri: [
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "X"}
+            ],
+        }
+    }
+    res_ch = backend.augment_rename_edit("src/helpers.cj", 4, 23, "GridCell", ch_edit)
+    assert unknown_uri in res_ch["changes"]
+    assert len(res_ch["changes"][path_to_file_uri(level_file)]) == 2
+    assert res_ch["changes"][path_to_file_uri(level_file)][0]["range"]["start"] == {"line": 2, "character": 24}
+
+    # 4. Overloaded external declaration only adds import to affected files (not untouched external files).
+    (shared / "src" / "engine" / "cell_extra.cj").write_text(
+        "package yilu_zip.engine\n\npublic func Cell(v: Int64): Int64 { return v }\n",
+        encoding="utf-8",
+    )
+    assert backend.augment_references("src/helpers.cj", 4, 23, []) == []
+    untouched_file = shared / "src" / "game" / "untouched.cj"
+    untouched_file.write_text(
+        "package yilu_zip.game\nimport yilu_zip.engine.{Cell, Wall}\nlet x = Cell(1)\n",
+        encoding="utf-8",
+    )
+    ov_res = backend.augment_rename_edit(
+        "src/helpers.cj",
+        4,
+        23,
+        "GridCell",
+        {
+            "documentChanges": [
+                {
+                    "textDocument": {"uri": path_to_file_uri(level_file), "version": 1},
+                    "edits": [
+                        {"range": {"start": {"line": 4, "character": 24}, "end": {"line": 4, "character": 28}}, "newText": "GridCell"}
+                    ],
+                }
+            ]
+        },
+    )
+    ov_uris = {e["textDocument"]["uri"] for e in ov_res["documentChanges"]}
+    assert ov_uris == {path_to_file_uri(level_file)}
+    assert any(te["newText"] == ", GridCell" for te in ov_res["documentChanges"][0]["edits"])

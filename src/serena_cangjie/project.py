@@ -24,6 +24,21 @@ _CROSS_TARGET_EXACT = frozenset(
     {"ohos", "android", "ios", "tvos", "watchos", "harmony", "harmonyos", "hos", "wasi"}
 )
 _CROSS_TARGET_PREFIXES = ("wasm", "baremetal")
+_DISCOVERY_SKIP_DIRS = frozenset(
+    {
+        "target",
+        "build",
+        "node_modules",
+        "oh_modules",
+        ".hvigor",
+        "dist",
+        "out",
+        "__pycache__",
+        "venv",
+        ".venv",
+    }
+)
+_DISCOVERY_MAX_DEPTH = 6
 _IDENT_PART_RE = re.compile(r"^`?[A-Za-z_][A-Za-z0-9_]*`?$")
 _PKG_IDENT_PART = r"(?:[A-Za-z_][A-Za-z0-9_]*::)?[A-Za-z_][A-Za-z0-9_]*"
 _PKG_DECL_RE = re.compile(
@@ -91,6 +106,39 @@ def _normalize_windows_uri(raw: str) -> str:
             return f"file://{host}/{rest}" if rest else f"file://{host}/"
 
     raise ValueError(f"Unsupported Windows path for file URI conversion: {raw!r}")
+
+
+def abs_path_from_uri(
+    uri: str,
+    *,
+    system: str | None = None,
+) -> str | None:
+    """Convert a ``file://`` URI (including Windows drive, extended, and UNC URIs) to an absolute path string."""
+    from urllib.parse import unquote, urlparse
+
+    effective_system = platform.system() if system is None else system
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        return None
+
+    decoded_path = unquote(parsed.path)
+    netloc = unquote(parsed.netloc)
+    looks_like_win_drive = len(decoded_path) >= 3 and decoded_path[0] == "/" and decoded_path[2] == ":"
+    is_win = effective_system == "Windows" or bool(netloc) or looks_like_win_drive
+
+    if is_win:
+        if netloc:
+            norm = PureWindowsPath(f"//{netloc}{decoded_path}").as_posix()
+        else:
+            stripped_path = decoded_path[1:] if looks_like_win_drive else decoded_path
+            norm = PureWindowsPath(_strip_windows_extended_prefix(stripped_path).replace("/", "\\")).as_posix()
+        if len(norm) > 3 or (len(norm) > 1 and not _WINDOWS_DRIVE_RE.match(norm)):
+            norm = norm.rstrip("/") or norm
+        return norm
+
+    if not decoded_path:
+        return None
+    return str(Path(decoded_path).resolve(strict=False))
 
 
 def rel_path_from_uri(
@@ -451,6 +499,7 @@ class _ProjectBuilder:
         self.module_conditions: dict[str, dict[str, str]] = {}
         self.visited: set[Path] = set()
         self.dir_to_name: dict[Path, str] = {}
+        self.name_to_dir: dict[str, Path] = {}
         self.data_cache: dict[Path, dict[str, Any] | None] = {}
 
     @staticmethod
@@ -479,6 +528,7 @@ class _ProjectBuilder:
         data: Mapping[str, Any],
         *,
         inherited_deps: list[tuple[str, Any, bool]] | None = None,
+        inherited_cond_opts: Mapping[str, str] | None = None,
         workspace_member_map: Mapping[str, Path] | None = None,
         workspace_combined: Mapping[str, Any] | None = None,
         workspace_root: Path | None = None,
@@ -496,14 +546,28 @@ class _ProjectBuilder:
             log.warning("Missing or empty package.name in %s", canon_dir / "cjpm.toml")
             return None
 
+        existing_dir = self.name_to_dir.get(name)
+        if existing_dir is not None and existing_dir != canon_dir:
+            log.warning(
+                "Skipping duplicate module name '%s' in %s (already registered from %s)",
+                name,
+                canon_dir,
+                existing_dir,
+            )
+            return None
+
         # Mark visited before recursing into dependencies so cycles terminate cleanly
         # while still recording both edges in `requires`.
         self.visited.add(canon_dir)
         self.dir_to_name[canon_dir] = name
+        self.name_to_dir[name] = canon_dir
 
-        mod_cond = _collect_condition_compile_options(
-            pkg,
-            *_iter_host_target_tables(data, system=self.system, machine=self.machine),
+        mod_cond = dict(inherited_cond_opts) if inherited_cond_opts else {}
+        mod_cond.update(
+            _collect_condition_compile_options(
+                pkg,
+                *_iter_host_target_tables(data, system=self.system, machine=self.machine),
+            )
         )
         if mod_cond:
             self.module_conditions[name] = mod_cond
@@ -584,56 +648,51 @@ class _ProjectBuilder:
         return name
 
 
-def build_project_init_options(
-    project_root: str | Path | None,
+def _discover_subproject_manifests(root: Path, *, max_depth: int = _DISCOVERY_MAX_DEPTH) -> list[Path]:
+    """Recursively discover subdirectory ``cjpm.toml`` manifests up to ``max_depth`` levels deep."""
+    found: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur = Path(dirpath)
+        rel = cur.relative_to(root)
+        depth = 0 if rel == Path(".") else len(rel.parts)
+        if depth >= 1 and "cjpm.toml" in filenames:
+            manifest = cur / "cjpm.toml"
+            if manifest.is_file():
+                found.append((rel.as_posix(), cur.resolve(strict=False)))
+        if depth >= max_depth:
+            dirnames[:] = []
+            continue
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in _DISCOVERY_SKIP_DIRS
+        )
+    found.sort(key=lambda item: item[0])
+    return [path for _rel, path in found]
+
+
+def _register_manifest_data(
+    builder: _ProjectBuilder,
+    manifest_dir: Path,
+    data: dict[str, Any],
     *,
-    warn_missing: bool = True,
-    system: str | None = None,
-    machine: str | None = None,
-) -> dict[str, Any]:
-    """Build official LSPServer initializationOptions derived from ``cjpm.toml``.
-
-    Returns an empty dict (with a warning) if ``cjpm.toml`` is missing or invalid.
-    """
-    if not project_root:
-        return {}
-
-    root = Path(project_root).resolve(strict=False)
-    manifest = root / "cjpm.toml"
-    if not manifest.is_file():
-        if warn_missing:
-            log.warning(
-                "No cjpm.toml found in %s; LSPServer will fall back to default root package naming "
-                "(cross-package navigation/references/rename may miss symbols).",
-                root,
-            )
-        return {}
-
-    data = _load_cjpm_toml(manifest)
-    if data is None:
-        return {}
-
-    effective_system = platform.system() if system is None else system
-    effective_machine = platform.machine() if machine is None else machine
-
-    builder = _ProjectBuilder(system=effective_system, machine=effective_machine)
-    builder.data_cache[root] = data
-
+    effective_system: str,
+    effective_machine: str,
+    is_discovered: bool = False,
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None, bool]:
     workspace_section = data.get("workspace") if isinstance(data.get("workspace"), Mapping) else None
     package_section = data.get("package") if isinstance(data.get("package"), Mapping) else None
 
     if workspace_section is not None:
-        member_dirs = _expand_workspace_members(root, workspace_section)
+        member_dirs = _expand_workspace_members(manifest_dir, workspace_section)
         member_manifests: list[tuple[Path, dict[str, Any]]] = []
         workspace_member_map: dict[str, Path] = {}
 
         if package_section is not None:
             root_mod_name = builder._format_module_name(package_section)
             if root_mod_name:
-                workspace_member_map[root_mod_name] = root
+                workspace_member_map[root_mod_name] = manifest_dir
                 raw_short = package_section.get("name")
                 if isinstance(raw_short, str) and raw_short.strip():
-                    workspace_member_map.setdefault(raw_short.strip(), root)
+                    workspace_member_map.setdefault(raw_short.strip(), manifest_dir)
         for member_dir in member_dirs:
             member_data = builder.load_manifest(member_dir)
             if member_data is None:
@@ -643,18 +702,25 @@ def build_project_init_options(
             if isinstance(member_pkg, Mapping):
                 mod_name = builder._format_module_name(member_pkg)
                 if mod_name:
-                    workspace_member_map[mod_name] = member_dir
+                    workspace_member_map.setdefault(mod_name, member_dir)
                     raw_short = member_pkg.get("name")
                     if isinstance(raw_short, str) and raw_short.strip():
                         workspace_member_map.setdefault(raw_short.strip(), member_dir)
 
         inherited_deps = _collect_raw_deps(data, system=effective_system, machine=effective_machine)
         workspace_combined = _get_combined_map(data)
+        inherited_cond: dict[str, str] | None = None
+        if is_discovered:
+            host_targets = list(
+                _iter_host_target_tables(data, system=effective_system, machine=effective_machine)
+            )
+            inherited_cond = _collect_condition_compile_options(workspace_section, *host_targets) or None
 
         if package_section is not None:
             builder.register_module(
-                root,
+                manifest_dir,
                 data,
+                inherited_cond_opts=inherited_cond,
                 workspace_member_map=workspace_member_map,
                 workspace_combined=workspace_combined,
             )
@@ -663,17 +729,94 @@ def build_project_init_options(
                 member_dir,
                 member_data,
                 inherited_deps=inherited_deps,
+                inherited_cond_opts=inherited_cond,
                 workspace_member_map=workspace_member_map,
                 workspace_combined=workspace_combined,
-                workspace_root=root,
+                workspace_root=manifest_dir,
             )
-    elif package_section is not None:
-        builder.register_module(root, data)
-    else:
-        log.warning("Neither [package] nor [workspace] found in %s", manifest)
+        return workspace_section, package_section, True
+
+    if package_section is not None:
+        builder.register_module(manifest_dir, data)
+        return None, package_section, True
+
+    log.warning("Neither [package] nor [workspace] found in %s", manifest_dir / "cjpm.toml")
+    return None, None, False
+
+
+def build_project_init_options(
+    project_root: str | Path | None,
+    *,
+    warn_missing: bool = True,
+    system: str | None = None,
+    machine: str | None = None,
+) -> dict[str, Any]:
+    """Build official LSPServer initializationOptions derived from ``cjpm.toml``.
+
+    When ``project_root/cjpm.toml`` is absent, recursively discovers subdirectory
+    ``cjpm.toml`` manifests and aggregates all valid modules. Returns an empty dict
+    (with a warning) if no valid manifest is found.
+    """
+    if not project_root:
         return {}
 
-    opts: dict[str, Any] = {}
+    root = Path(project_root).resolve(strict=False)
+    effective_system = platform.system() if system is None else system
+    effective_machine = platform.machine() if machine is None else machine
+    builder = _ProjectBuilder(system=effective_system, machine=effective_machine)
+
+    manifest = root / "cjpm.toml"
+    if not manifest.is_file():
+        sub_dirs = _discover_subproject_manifests(root)
+        for sub_dir in sub_dirs:
+            if sub_dir in builder.visited:
+                continue
+            sub_data = builder.load_manifest(sub_dir)
+            if sub_data is None:
+                continue
+            _register_manifest_data(
+                builder,
+                sub_dir,
+                sub_data,
+                effective_system=effective_system,
+                effective_machine=effective_machine,
+                is_discovered=True,
+            )
+        if not builder.modules:
+            if warn_missing:
+                log.warning(
+                    "No cjpm.toml found in %s; LSPServer will fall back to default root package naming "
+                    "(cross-package navigation/references/rename may miss symbols).",
+                    root,
+                )
+            return {}
+
+        opts: dict[str, Any] = {"multiModuleOption": builder.modules}
+        target_lib = _resolve_target_lib(root, None, None)
+        if target_lib is not None:
+            opts["targetLib"] = target_lib
+        per_mod_cond = {mod: cfg for mod, cfg in builder.module_conditions.items() if cfg}
+        if per_mod_cond:
+            opts["moduleConditionCompileOption"] = per_mod_cond
+        return opts
+
+    data = _load_cjpm_toml(manifest)
+    if data is None:
+        return {}
+
+    builder.data_cache[root] = data
+    workspace_section, package_section, valid = _register_manifest_data(
+        builder,
+        root,
+        data,
+        effective_system=effective_system,
+        effective_machine=effective_machine,
+        is_discovered=False,
+    )
+    if not valid:
+        return {}
+
+    opts = {}
     if builder.modules:
         opts["multiModuleOption"] = builder.modules
 

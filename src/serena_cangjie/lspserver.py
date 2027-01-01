@@ -20,13 +20,17 @@ from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 
 from .detect import MACRO_SECURITY_WARNING, ResolvedBackend, build_lspserver_env
 from .project import (
+    _is_windows_path,
     _mask_comments_and_strings,
+    _strip_windows_extended_prefix,
+    abs_path_from_uri,
     build_project_init_options,
     count_top_level_declarations,
     find_explicit_import_edit_descriptors,
     parse_package_declaration,
-    rel_path_from_uri,
+    path_to_file_uri,
 )
+from pathlib import PureWindowsPath
 
 if TYPE_CHECKING:
     from solidlsp import SolidLanguageServer
@@ -304,17 +308,71 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _norm_rel_key(rel: str, *, case_insensitive: bool) -> str:
-    norm = rel.replace("\\", "/")
-    return norm.lower() if case_insensitive else norm
+def _norm_abs_key(abs_path: str | Path, *, case_insensitive: bool) -> str:
+    raw = str(abs_path).replace("\\", "/")
+    if len(raw) > 1 and not (len(raw) == 3 and raw[1:3] == ":/"):
+        raw = raw.rstrip("/") or "/"
+    return raw.casefold() if case_insensitive else raw
 
 
-def _parse_location_key(loc: Any, *, case_insensitive: bool) -> tuple[str, int, int, str] | None:
-    """Validate an LSP Location dict and return ``(norm_rel_key, line, character, raw_posix_rel)``."""
+def _resolve_abs_path_str(raw: str | Path) -> str:
+    text = str(raw)
+    if _is_windows_path(text):
+        norm = PureWindowsPath(_strip_windows_extended_prefix(text).replace("/", "\\")).as_posix()
+        if len(norm) > 1 and not (len(norm) == 3 and norm[1:3] == ":/"):
+            norm = norm.rstrip("/") or norm
+        return norm
+    return str(Path(text).resolve(strict=False))
+
+
+def _relative_parts_within_root(
+    abs_path: str | Path,
+    root_path: str | Path,
+    *,
+    case_insensitive: bool,
+) -> tuple[str, ...] | None:
+    raw_abs = _resolve_abs_path_str(abs_path).replace("\\", "/")
+    raw_root = _resolve_abs_path_str(root_path).replace("\\", "/")
+    if len(raw_abs) > 1 and not (len(raw_abs) == 3 and raw_abs[1:3] == ":/"):
+        raw_abs = raw_abs.rstrip("/") or "/"
+    if len(raw_root) > 1 and not (len(raw_root) == 3 and raw_root[1:3] == ":/"):
+        raw_root = raw_root.rstrip("/") or "/"
+    cmp_abs = raw_abs.casefold() if case_insensitive else raw_abs
+    cmp_root = raw_root.casefold() if case_insensitive else raw_root
+    if cmp_abs == cmp_root:
+        return ()
+    if cmp_root == "/":
+        if not cmp_abs.startswith("/"):
+            return None
+        tail = raw_abs[1:]
+    else:
+        prefix = cmp_root + "/"
+        if not cmp_abs.startswith(prefix):
+            return None
+        tail = raw_abs[len(raw_root) + 1 :]
+    return tuple(seg for seg in tail.split("/") if seg)
+
+
+def _is_within_root(
+    abs_path: str | Path,
+    root_path: str | Path,
+    *,
+    case_insensitive: bool,
+) -> bool:
+    return (
+        _relative_parts_within_root(abs_path, root_path, case_insensitive=case_insensitive)
+        is not None
+    )
+
+
+def _parse_location_abs(
+    loc: Any,
+    *,
+    repo_root: str | Path,
+    case_insensitive: bool,
+) -> tuple[str, str, int, int, str] | None:
+    """Validate an LSP Location dict and return ``(norm_abs_key, abs_path, line, char, posix_rel)``."""
     if not isinstance(loc, dict):
-        return None
-    raw_rel = loc.get("relativePath")
-    if not isinstance(raw_rel, str) or not raw_rel:
         return None
     rng = loc.get("range")
     if not isinstance(rng, dict):
@@ -326,8 +384,59 @@ def _parse_location_key(loc: Any, *, case_insensitive: bool) -> tuple[str, int, 
     col = start.get("character")
     if not _is_int(line) or not _is_int(col):
         return None
-    posix_rel = raw_rel.replace("\\", "/")
-    return _norm_rel_key(posix_rel, case_insensitive=case_insensitive), line, col, posix_rel
+
+    raw_abs = loc.get("absolutePath")
+    raw_uri = loc.get("uri")
+    raw_rel = loc.get("relativePath")
+
+    abs_path: str | None = None
+    if isinstance(raw_abs, str) and raw_abs:
+        abs_path = _resolve_abs_path_str(raw_abs)
+    elif isinstance(raw_uri, str) and raw_uri:
+        abs_path = abs_path_from_uri(raw_uri)
+    elif isinstance(raw_rel, str) and raw_rel:
+        abs_path = _resolve_abs_path_str(os.path.join(str(repo_root), raw_rel))
+
+    if not abs_path:
+        return None
+
+    if isinstance(raw_rel, str) and raw_rel:
+        posix_rel = raw_rel.replace("\\", "/")
+    else:
+        try:
+            posix_rel = os.path.relpath(abs_path, _resolve_abs_path_str(repo_root)).replace("\\", "/")
+        except ValueError:
+            posix_rel = abs_path.replace("\\", "/")
+
+    return _norm_abs_key(abs_path, case_insensitive=case_insensitive), abs_path, line, col, posix_rel
+
+
+def _is_brace_depth_zero_at(text: str, line: int, u16_col: int) -> bool:
+    """Return True when masked source brace depth immediately before ``(line, u16_col)`` is 0."""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    masked = _mask_comments_and_strings(norm)
+    masked_lines = masked.split("\n")
+    orig_lines = norm.split("\n")
+    if line < 0 or line >= len(masked_lines):
+        return False
+    char_idx = _u16_col_to_char_idx(orig_lines[line], u16_col)
+    depth = 0
+    for idx in range(line):
+        for ch in masked_lines[idx]:
+            if ch == "{":
+                depth += 1
+            elif ch == "}" and depth > 0:
+                depth -= 1
+    for ch in masked_lines[line][:char_idx]:
+        if ch == "{":
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+    return depth == 0
+
+
+def _is_outside_workspace_error(exc: Exception) -> bool:
+    return "outside of configured workspaces" in str(exc).lower()
 
 
 def _is_line_private_decl(text: str, line: int, u16_col: int) -> bool:
@@ -388,6 +497,8 @@ class OfficialLspServerBackend:
         self._first_progress_seen = threading.Event()
         self._idle = threading.Event()
         self._idle.set()
+        self._module_roots: list[Path] | None = None
+        self._module_src_roots: list[Path] = []
 
         if not ls.config.is_project_trusted:
             log.warning(MACRO_SECURITY_WARNING)
@@ -468,7 +579,143 @@ class OfficialLspServerBackend:
                 init_opts = {}
                 params["initializationOptions"] = init_opts
             init_opts.update(overrides)
+        self._record_module_roots_from_init_options(params.get("initializationOptions"))
         return params
+
+    def _record_module_roots_from_init_options(self, init_opts: Any) -> None:
+        repo_root = Path(_resolve_abs_path_str(self._ls.repository_root_path))
+        mod_roots: list[Path] = [repo_root]
+        src_roots: list[Path] = []
+        seen_mod = {_norm_abs_key(repo_root, case_insensitive=self._case_insensitive)}
+        seen_src: set[str] = set()
+
+        mm = init_opts.get("multiModuleOption") if isinstance(init_opts, Mapping) else None
+        if isinstance(mm, Mapping):
+            for mod_uri, mod_entry in mm.items():
+                if isinstance(mod_uri, str):
+                    mod_abs = abs_path_from_uri(mod_uri)
+                    if mod_abs:
+                        key = _norm_abs_key(mod_abs, case_insensitive=self._case_insensitive)
+                        if key not in seen_mod:
+                            seen_mod.add(key)
+                            mod_roots.append(Path(mod_abs))
+                if isinstance(mod_entry, Mapping):
+                    raw_src = mod_entry.get("src_path")
+                    if isinstance(raw_src, str):
+                        src_abs = abs_path_from_uri(raw_src)
+                        if src_abs:
+                            key = _norm_abs_key(src_abs, case_insensitive=self._case_insensitive)
+                            if key not in seen_src:
+                                seen_src.add(key)
+                                src_roots.append(Path(src_abs))
+
+        self._module_roots = mod_roots
+        self._module_src_roots = src_roots
+
+    def _ensure_module_roots_loaded(self) -> tuple[list[Path], list[Path]]:
+        if self._module_roots is None:
+            raw_cs = getattr(self._ls, "custom_settings", None)
+            raw_settings = getattr(raw_cs, "settings", None)
+            settings = raw_settings if isinstance(raw_settings, Mapping) else None
+            try:
+                init_opts = build_lspserver_init_options(
+                    settings,
+                    repository_root_path=self._ls.repository_root_path,
+                )
+            except Exception as exc:
+                log.debug("Lazy module root discovery failed for %s: %s", self._ls.repository_root_path, exc)
+                init_opts = None
+            self._record_module_roots_from_init_options(init_opts)
+        return self._module_roots or [], self._module_src_roots
+
+    def _get_allowed_roots(self) -> list[Path]:
+        mod_roots, src_roots = self._ensure_module_roots_loaded()
+        repo_root = Path(_resolve_abs_path_str(self._ls.repository_root_path))
+        dedup: list[Path] = []
+        seen: set[str] = set()
+        for candidate in (repo_root, *mod_roots, *src_roots):
+            resolved = Path(_resolve_abs_path_str(candidate))
+            key = _norm_abs_key(resolved, case_insensitive=self._case_insensitive)
+            if key not in seen:
+                seen.add(key)
+                dedup.append(resolved)
+        # Longest-prefix-first so nested roots match their tightest boundary.
+        dedup.sort(key=lambda p: len(str(p)), reverse=True)
+        return dedup
+
+    def _get_extra_scan_roots(self) -> list[Path]:
+        mod_roots, src_roots = self._ensure_module_roots_loaded()
+        repo_root = Path(_resolve_abs_path_str(self._ls.repository_root_path))
+        candidates: list[Path] = []
+        seen: set[str] = set()
+        for candidate in (*mod_roots, *src_roots):
+            resolved = Path(_resolve_abs_path_str(candidate))
+            key = _norm_abs_key(resolved, case_insensitive=self._case_insensitive)
+            if key in seen:
+                continue
+            if _is_within_root(resolved, repo_root, case_insensitive=self._case_insensitive):
+                continue
+            if not resolved.is_dir():
+                continue
+            seen.add(key)
+            candidates.append(resolved)
+        # Shortest-first so a parent module root subsumes its own nested src_path.
+        candidates.sort(key=lambda p: len(str(p)))
+        kept: list[Path] = []
+        for cand in candidates:
+            if any(_is_within_root(cand, parent, case_insensitive=self._case_insensitive) for parent in kept):
+                continue
+            kept.append(cand)
+        return kept
+
+    def _match_allowed_root(self, abs_path: str | Path) -> tuple[Path, tuple[str, ...]] | None:
+        for allowed in self._get_allowed_roots():
+            rel_parts = _relative_parts_within_root(
+                abs_path, allowed, case_insensitive=self._case_insensitive
+            )
+            if rel_parts is not None:
+                return allowed, rel_parts
+        return None
+
+    def _is_in_allowed_roots(self, abs_path: str | Path) -> bool:
+        return self._match_allowed_root(abs_path) is not None
+
+    def _find_case_insensitive_file(self, base_root: Path, rel_parts: tuple[str, ...]) -> Path | None:
+        resolved_base = Path(_resolve_abs_path_str(base_root))
+        cur = resolved_base
+        for part in rel_parts:
+            if not part or part == ".":
+                continue
+            if part == "..":
+                return None
+            direct = cur / part
+            if direct.exists():
+                nxt = direct
+            else:
+                try:
+                    with os.scandir(cur) as it:
+                        matches = sorted(
+                            (entry.name, entry.path)
+                            for entry in it
+                            if entry.name.casefold() == part.casefold()
+                        )
+                except OSError:
+                    return None
+                if not matches:
+                    return None
+                nxt = Path(matches[0][1])
+            if not _is_within_root(
+                nxt.resolve(strict=False), resolved_base, case_insensitive=self._case_insensitive
+            ):
+                return None
+            cur = nxt
+        if not cur.is_file():
+            return None
+        if not _is_within_root(
+            cur.resolve(strict=False), resolved_base, case_insensitive=self._case_insensitive
+        ):
+            return None
+        return cur
 
     def start_server(self) -> None:
         server = self._ls.server
@@ -527,11 +774,10 @@ class OfficialLspServerBackend:
                 )
 
     def _get_open_buffer_map(self) -> dict[str, tuple[str, str]]:
-        """Return ``{norm_rel_key: (posix_rel, contents)}`` for in-memory SolidLSP buffers."""
+        """Return ``{norm_abs_key: (abs_path, contents)}`` for in-memory SolidLSP buffers."""
         buffers = getattr(self._ls, "open_file_buffers", None)
         if not isinstance(buffers, Mapping):
             return {}
-        root = self._ls.repository_root_path
         out: dict[str, tuple[str, str]] = {}
         for uri, fb in buffers.items():
             if not isinstance(uri, str):
@@ -539,24 +785,51 @@ class OfficialLspServerBackend:
             contents = getattr(fb, "contents", None)
             if not isinstance(contents, str):
                 continue
-            rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive)
-            if rel is not None and rel:
-                out[_norm_rel_key(rel, case_insensitive=self._case_insensitive)] = (rel, contents)
+            abs_path = abs_path_from_uri(uri)
+            if abs_path and self._is_in_allowed_roots(abs_path):
+                key = _norm_abs_key(abs_path, case_insensitive=self._case_insensitive)
+                out[key] = (abs_path, contents)
         return out
+
+    def _read_abs_text(
+        self,
+        abs_path: str | Path,
+        open_map: Mapping[str, tuple[str, str]],
+    ) -> str | None:
+        resolved_abs = _resolve_abs_path_str(abs_path)
+        key = _norm_abs_key(resolved_abs, case_insensitive=self._case_insensitive)
+        if key in open_map:
+            return open_map[key][1]
+        matched = self._match_allowed_root(resolved_abs)
+        if matched is None:
+            return None
+        allowed_root, rel_parts = matched
+        if not rel_parts:
+            return None
+        candidate = allowed_root.joinpath(*rel_parts)
+        try:
+            cand_resolved = candidate.resolve(strict=False)
+            if not _is_within_root(cand_resolved, allowed_root, case_insensitive=self._case_insensitive):
+                return None
+            return cand_resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            if not self._case_insensitive:
+                return None
+        ci_path = self._find_case_insensitive_file(allowed_root, rel_parts)
+        if ci_path is None:
+            return None
+        try:
+            return ci_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
 
     def _read_project_text(
         self,
         rel_path: str,
         open_map: Mapping[str, tuple[str, str]],
     ) -> str | None:
-        key = _norm_rel_key(rel_path, case_insensitive=self._case_insensitive)
-        if key in open_map:
-            return open_map[key][1]
-        root = Path(self._ls.repository_root_path)
-        try:
-            return (root / rel_path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return None
+        abs_path = os.path.join(self._ls.repository_root_path, rel_path)
+        return self._read_abs_text(abs_path, open_map)
 
     def _safe_is_ignored_path(self, rel_path: str, *, ignore_unsupported_files: bool = True) -> bool:
         fn = getattr(self._ls, "is_ignored_path", None)
@@ -583,7 +856,7 @@ class OfficialLspServerBackend:
         column: int,
         open_map: Mapping[str, tuple[str, str]],
     ) -> dict[str, Any] | None:
-        """Resolve symbol identity, scope eligibility, package name, and overload count."""
+        """Resolve symbol identity, scope eligibility, package name, and def key."""
         src_text = self._read_project_text(relative_file_path, open_map)
         if src_text is None:
             return None
@@ -592,12 +865,17 @@ class OfficialLspServerBackend:
             return None
 
         defs = self._safe_request_definition(relative_file_path, line, column)
-        parsed_def = _parse_location_key(defs[0], case_insensitive=self._case_insensitive) if defs else None
+        repo_root = _resolve_abs_path_str(self._ls.repository_root_path)
+        parsed_def = (
+            _parse_location_abs(defs[0], repo_root=repo_root, case_insensitive=self._case_insensitive)
+            if defs
+            else None
+        )
         if parsed_def is None:
             return None
-        def_norm_rel, def_line, def_col, def_rel = parsed_def
+        def_norm_abs, def_abs, def_line, def_col, def_rel = parsed_def
 
-        def_text = self._read_project_text(def_rel, open_map)
+        def_text = self._read_abs_text(def_abs, open_map)
         if def_text is None:
             return None
         target_pkg = parse_package_declaration(def_text)
@@ -607,21 +885,39 @@ class OfficialLspServerBackend:
         # Early scope pruning: skip local vars, parameters, members, and private top-level declarations.
         if _is_line_private_decl(def_text, def_line, def_col):
             return None
-        try:
-            doc_symbols = self._ls.request_document_symbols(def_rel)
-        except Exception as exc:
-            log.warning("request_document_symbols failed for %s during import sync: %s", def_rel, exc)
-            return None
-        is_root = _is_top_level_root_symbol(doc_symbols, def_line, def_col)
-        if is_root is False:
-            return None
-        if is_root is None and count_top_level_declarations(def_text, old_name) == 0:
-            return None
+
+        def _lexical_top_level_ok() -> bool:
+            return (
+                _is_brace_depth_zero_at(def_text, def_line, def_col)
+                and count_top_level_declarations(def_text, old_name) > 0
+            )
+
+        in_repo = _is_within_root(def_abs, repo_root, case_insensitive=self._case_insensitive)
+        if not in_repo:
+            if not _lexical_top_level_ok():
+                return None
+        else:
+            try:
+                doc_symbols = self._ls.request_document_symbols(def_rel)
+            except Exception as exc:
+                if _is_outside_workspace_error(exc):
+                    if not _lexical_top_level_ok():
+                        return None
+                else:
+                    log.warning("request_document_symbols failed for %s during import sync: %s", def_rel, exc)
+                    return None
+            else:
+                is_root = _is_top_level_root_symbol(doc_symbols, def_line, def_col)
+                if is_root is False:
+                    return None
+                if is_root is None and count_top_level_declarations(def_text, old_name) == 0:
+                    return None
 
         return {
             "old_name": old_name,
             "target_pkg": target_pkg,
-            "def_key": (def_norm_rel, def_line, def_col),
+            "def_key": (def_norm_abs, def_line, def_col),
+            "def_abs": def_abs,
         }
 
     def _scan_project_files(
@@ -629,60 +925,74 @@ class OfficialLspServerBackend:
         target_pkg: str,
         old_name: str,
         open_map: Mapping[str, tuple[str, str]],
-    ) -> tuple[int, list[tuple[str, str, str, list[dict[str, Any]]]]]:
-        """Single repo walk counting package-level overloads and collecting explicit import candidates.
+    ) -> tuple[int, list[tuple[str, str, str, bool, str, list[dict[str, Any]]]]]:
+        """Single walk across repo root and extra local modules counting overloads & import candidates.
 
-        Returns ``(top_level_decl_count, [(norm_rel, posix_rel, text, descriptors), ...])``.
+        Returns ``(top_level_decl_count, [(norm_abs, abs_path, rel_to_repo, in_repo, text, descs), ...])``.
         """
-        root = Path(self._ls.repository_root_path)
+        repo_root_str = _resolve_abs_path_str(self._ls.repository_root_path)
+        repo_root = Path(repo_root_str)
+        scan_roots = [repo_root, *self._get_extra_scan_roots()]
         decl_count = 0
-        candidates: list[tuple[str, str, str, list[dict[str, Any]]]] = []
+        candidates: list[tuple[str, str, str, bool, str, list[dict[str, Any]]]] = []
         seen_files: set[str] = set()
 
-        def _visit(cand_rel: str) -> None:
-            norm_rel = _norm_rel_key(cand_rel, case_insensitive=self._case_insensitive)
-            if norm_rel in seen_files:
+        def _visit(cand_abs_path: Path) -> None:
+            nonlocal decl_count
+            cand_abs = _resolve_abs_path_str(cand_abs_path)
+            norm_abs = _norm_abs_key(cand_abs, case_insensitive=self._case_insensitive)
+            if norm_abs in seen_files:
                 return
-            if self._safe_is_ignored_path(cand_rel):
+            in_repo = _is_within_root(cand_abs, repo_root_str, case_insensitive=self._case_insensitive)
+            try:
+                rel_to_repo = os.path.relpath(cand_abs, repo_root_str).replace("\\", "/")
+            except ValueError:
+                rel_to_repo = cand_abs.replace("\\", "/")
+            if in_repo and self._safe_is_ignored_path(rel_to_repo):
                 return
-            seen_files.add(norm_rel)
-            cand_text = self._read_project_text(cand_rel, open_map)
+            seen_files.add(norm_abs)
+            cand_text = self._read_abs_text(cand_abs, open_map)
             if cand_text is None:
                 return
             # Cheap literal prefilter before lexical masking.
             if old_name not in cand_text:
                 return
             if parse_package_declaration(cand_text) == target_pkg:
-                decl_count_delta = count_top_level_declarations(cand_text, old_name)
-                nonlocal decl_count
-                decl_count += decl_count_delta
+                decl_count += count_top_level_declarations(cand_text, old_name)
             if "import" in cand_text:
                 descs = find_explicit_import_edit_descriptors(cand_text, target_pkg, old_name)
                 if descs:
-                    candidates.append((norm_rel, cand_rel, cand_text, descs))
+                    candidates.append((norm_abs, cand_abs, rel_to_repo, in_repo, cand_text, descs))
 
-        for dirpath, dirnames, filenames in os.walk(root):
-            rel_dir_path = Path(dirpath).relative_to(root)
-            kept_dirs: list[str] = []
-            for d in sorted(dirnames):
-                if d.startswith(".") or self._ls.is_ignored_dirname(d):
-                    continue
-                sub_rel = (rel_dir_path / d).as_posix() if str(rel_dir_path) != "." else d
-                if self._safe_is_ignored_path(sub_rel, ignore_unsupported_files=False):
-                    continue
-                kept_dirs.append(d)
-            dirnames[:] = kept_dirs
+        for scan_root in scan_roots:
+            if not scan_root.is_dir():
+                continue
+            scan_is_repo = _norm_abs_key(scan_root, case_insensitive=self._case_insensitive) == _norm_abs_key(
+                repo_root_str, case_insensitive=self._case_insensitive
+            )
+            for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=False):
+                cur_dir = Path(dirpath)
+                rel_dir_path = cur_dir.relative_to(scan_root)
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    if d.startswith(".") or self._ls.is_ignored_dirname(d):
+                        continue
+                    if scan_is_repo:
+                        sub_rel = (rel_dir_path / d).as_posix() if str(rel_dir_path) != "." else d
+                        if self._safe_is_ignored_path(sub_rel, ignore_unsupported_files=False):
+                            continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
 
-            for filename in sorted(filenames):
-                if not filename.endswith(".cj"):
-                    continue
-                cand_rel = (rel_dir_path / filename).as_posix() if str(rel_dir_path) != "." else filename
-                _visit(cand_rel)
+                for filename in sorted(filenames):
+                    if not filename.endswith(".cj"):
+                        continue
+                    _visit(cur_dir / filename)
 
         # Include any unsaved in-memory .cj buffers not present on disk.
-        for _norm_rel, (buf_rel, _contents) in open_map.items():
-            if buf_rel.endswith(".cj"):
-                _visit(buf_rel)
+        for _norm_abs, (buf_abs, _contents) in open_map.items():
+            if buf_abs.endswith(".cj"):
+                _visit(Path(buf_abs))
 
         return decl_count, candidates
 
@@ -692,10 +1002,11 @@ class OfficialLspServerBackend:
         desc: Mapping[str, Any],
         def_key: tuple[str, int, int],
     ) -> bool:
+        repo_root = _resolve_abs_path_str(self._ls.repository_root_path)
         imp_defs = self._safe_request_definition(cand_rel, desc["line"], desc["start"])
         for loc in imp_defs:
-            parsed = _parse_location_key(loc, case_insensitive=self._case_insensitive)
-            if parsed is not None and parsed[:3] == def_key:
+            parsed = _parse_location_abs(loc, repo_root=repo_root, case_insensitive=self._case_insensitive)
+            if parsed is not None and (parsed[0], parsed[2], parsed[3]) == def_key:
                 return True
         return False
 
@@ -721,31 +1032,36 @@ class OfficialLspServerBackend:
         if decl_count > 1 or not candidates:
             return refs
 
+        repo_root = _resolve_abs_path_str(self._ls.repository_root_path)
         seen: set[tuple[str, int, int]] = set()
         for r in refs:
-            parsed = _parse_location_key(r, case_insensitive=self._case_insensitive)
+            parsed = _parse_location_abs(r, repo_root=repo_root, case_insensitive=self._case_insensitive)
             if parsed is not None:
-                seen.add(parsed[:3])
+                seen.add((parsed[0], parsed[2], parsed[3]))
 
         result = list(refs)
-        for norm_rel, cand_rel, _cand_text, descs in candidates:
+        for norm_abs, cand_abs, cand_rel, in_repo, _cand_text, descs in candidates:
             for desc in descs:
-                key = (norm_rel, desc["line"], desc["start"])
+                key = (norm_abs, desc["line"], desc["start"])
                 if key in seen:
                     continue
-                if not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
+                if in_repo and not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
                     continue
                 seen.add(key)
-                abs_path = os.path.join(self._ls.repository_root_path, *cand_rel.split("/"))
+                uri = self._ls._resolve_file_uri(cand_rel) if in_repo else path_to_file_uri(cand_abs)
+                try:
+                    rel_out = os.path.relpath(cand_abs, repo_root)
+                except ValueError:
+                    rel_out = cand_rel
                 result.append(
                     {
-                        "uri": self._ls._resolve_file_uri(cand_rel),
+                        "uri": uri,
                         "range": {
                             "start": {"line": desc["line"], "character": desc["start"]},
                             "end": {"line": desc["line"], "character": desc["end"]},
                         },
-                        "absolutePath": abs_path,
-                        "relativePath": os.path.join(*cand_rel.split("/")),
+                        "absolutePath": cand_abs,
+                        "relativePath": rel_out,
                     }
                 )
         return result
@@ -824,11 +1140,12 @@ class OfficialLspServerBackend:
         src_text = self._read_project_text(relative_file_path, open_map)
         old_name = _extract_identifier_at_u16(src_text, line, column) if src_text is not None else None
 
-        root = self._ls.repository_root_path
-        by_norm_rel: dict[str, Any] = {}
+        repo_root = _resolve_abs_path_str(self._ls.repository_root_path)
+        by_norm_abs: dict[str, Any] = {}
         passthrough_doc_changes: list[Any] = []
-        raw_edits_by_norm_rel: dict[str, list[Any]] = {}
-        display_rel_by_norm_rel: dict[str, str] = {}
+        passthrough_changes: dict[str, list[dict[str, Any]]] = {}
+        raw_edits_by_norm_abs: dict[str, list[Any]] = {}
+        display_abs_by_norm_abs: dict[str, str] = {}
 
         if use_doc_changes:
             for entry in doc_changes:
@@ -837,59 +1154,65 @@ class OfficialLspServerBackend:
                     continue
                 td = entry.get("textDocument")
                 uri = td.get("uri") if isinstance(td, dict) else None
-                rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive) if isinstance(uri, str) else None
-                if rel is None:
+                abs_p = abs_path_from_uri(uri) if isinstance(uri, str) else None
+                if abs_p is None or not self._is_in_allowed_roots(abs_p):
                     passthrough_doc_changes.append(entry)
                     continue
-                norm_rel = _norm_rel_key(rel, case_insensitive=self._case_insensitive)
-                if norm_rel not in by_norm_rel:
-                    by_norm_rel[norm_rel] = entry
-                    display_rel_by_norm_rel[norm_rel] = rel
-                    raw_edits_by_norm_rel[norm_rel] = []
+                norm_abs = _norm_abs_key(abs_p, case_insensitive=self._case_insensitive)
+                if norm_abs not in by_norm_abs:
+                    by_norm_abs[norm_abs] = entry
+                    display_abs_by_norm_abs[norm_abs] = abs_p
+                    raw_edits_by_norm_abs[norm_abs] = []
                 if isinstance(entry.get("edits"), list):
-                    raw_edits_by_norm_rel[norm_rel].extend(entry["edits"])
+                    raw_edits_by_norm_abs[norm_abs].extend(entry["edits"])
         else:
             for uri, edits_list in changes_map.items():
                 if not isinstance(uri, str):
                     continue
-                rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive)
-                if rel is None:
+                abs_p = abs_path_from_uri(uri)
+                if abs_p is None or not self._is_in_allowed_roots(abs_p):
+                    passthrough_changes[uri] = edits_list
                     continue
-                norm_rel = _norm_rel_key(rel, case_insensitive=self._case_insensitive)
-                if norm_rel not in by_norm_rel:
-                    by_norm_rel[norm_rel] = uri
-                    display_rel_by_norm_rel[norm_rel] = rel
-                    raw_edits_by_norm_rel[norm_rel] = []
+                norm_abs = _norm_abs_key(abs_p, case_insensitive=self._case_insensitive)
+                if norm_abs not in by_norm_abs:
+                    by_norm_abs[norm_abs] = uri
+                    display_abs_by_norm_abs[norm_abs] = abs_p
+                    raw_edits_by_norm_abs[norm_abs] = []
                 if isinstance(edits_list, list):
-                    raw_edits_by_norm_rel[norm_rel].extend(edits_list)
+                    raw_edits_by_norm_abs[norm_abs].extend(edits_list)
 
-        cleaned_edits_by_norm_rel: dict[str, list[dict[str, Any]]] = {}
-        for norm_rel, raw_list in raw_edits_by_norm_rel.items():
-            rel = display_rel_by_norm_rel[norm_rel]
-            file_text = self._read_project_text(rel, open_map)
+        cleaned_edits_by_norm_abs: dict[str, list[dict[str, Any]]] = {}
+        for norm_abs, raw_list in raw_edits_by_norm_abs.items():
+            abs_p = display_abs_by_norm_abs[norm_abs]
+            try:
+                rel_label = os.path.relpath(abs_p, repo_root).replace("\\", "/")
+            except ValueError:
+                rel_label = abs_p.replace("\\", "/")
+            file_text = self._read_abs_text(abs_p, open_map)
             cleaned = _sanitize_file_edits(
                 raw_list,
                 file_text=file_text,
                 old_name=old_name,
-                rel_label=rel,
+                rel_label=rel_label,
             )
-            cleaned_edits_by_norm_rel[norm_rel] = cleaned
+            cleaned_edits_by_norm_abs[norm_abs] = cleaned
 
-        affected_rels = {nr for nr, edits in cleaned_edits_by_norm_rel.items() if edits}
+        affected_abs = {na for na, edits in cleaned_edits_by_norm_abs.items() if edits}
 
         info = self._resolve_import_target_info(relative_file_path, line, column, open_map)
         if info is not None:
             decl_count, candidates = self._scan_project_files(info["target_pkg"], info["old_name"], open_map)
             is_overloaded = decl_count > 1
-            for norm_rel, cand_rel, cand_text, descs in candidates:
-                if is_overloaded and norm_rel not in affected_rels:
+            for norm_abs, cand_abs, cand_rel, in_repo, cand_text, descs in candidates:
+                if is_overloaded and norm_abs not in affected_abs:
                     continue
                 added_new_import_in_file = False
                 for desc in descs:
                     if is_overloaded and added_new_import_in_file:
                         break
-                    if not is_overloaded and not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
-                        continue
+                    if not is_overloaded and in_repo:
+                        if not self._verify_descriptor_matches_def(cand_rel, desc, info["def_key"]):
+                            continue
                     text_edit = self._build_import_text_edit(
                         is_overloaded=is_overloaded,
                         target_pkg=info["target_pkg"],
@@ -902,7 +1225,7 @@ class OfficialLspServerBackend:
                     new_span = _extract_edit_span(text_edit)
                     if new_span is None:
                         continue
-                    existing = cleaned_edits_by_norm_rel.setdefault(norm_rel, [])
+                    existing = cleaned_edits_by_norm_abs.setdefault(norm_abs, [])
                     duplicate = False
                     overlapping = False
                     for prev_te in existing:
@@ -921,18 +1244,19 @@ class OfficialLspServerBackend:
                     existing.append(text_edit)
                     if is_overloaded:
                         added_new_import_in_file = True
-                    if norm_rel not in by_norm_rel:
-                        display_rel_by_norm_rel[norm_rel] = cand_rel
+                    if norm_abs not in by_norm_abs:
+                        display_abs_by_norm_abs[norm_abs] = cand_abs
+                        target_uri = self._ls._resolve_file_uri(cand_rel) if in_repo else path_to_file_uri(cand_abs)
                         if use_doc_changes:
-                            by_norm_rel[norm_rel] = {
+                            by_norm_abs[norm_abs] = {
                                 "textDocument": {
-                                    "uri": self._ls._resolve_file_uri(cand_rel),
+                                    "uri": target_uri,
                                     "version": None,
                                 },
                                 "edits": [],
                             }
                         else:
-                            by_norm_rel[norm_rel] = self._ls._resolve_file_uri(cand_rel)
+                            by_norm_abs[norm_abs] = target_uri
 
         def _sort_key(te: Any) -> tuple[int, int, int, int]:
             span = _extract_edit_span(te)
@@ -940,8 +1264,8 @@ class OfficialLspServerBackend:
 
         if use_doc_changes:
             rebuilt_doc_changes: list[Any] = list(passthrough_doc_changes)
-            for norm_rel, entry in by_norm_rel.items():
-                edits = cleaned_edits_by_norm_rel.get(norm_rel, [])
+            for norm_abs, entry in by_norm_abs.items():
+                edits = cleaned_edits_by_norm_abs.get(norm_abs, [])
                 if not edits:
                     continue
                 edits.sort(key=_sort_key)
@@ -949,15 +1273,9 @@ class OfficialLspServerBackend:
                 rebuilt_doc_changes.append(entry)
             edit["documentChanges"] = rebuilt_doc_changes
         else:
-            rebuilt_changes: dict[str, list[dict[str, Any]]] = {}
-            for uri, edits_list in changes_map.items():
-                if not isinstance(uri, str):
-                    continue
-                rel = rel_path_from_uri(root, uri, case_insensitive=self._case_insensitive)
-                if rel is None:
-                    rebuilt_changes[uri] = edits_list
-            for norm_rel, target_uri in by_norm_rel.items():
-                edits = cleaned_edits_by_norm_rel.get(norm_rel, [])
+            rebuilt_changes: dict[str, list[dict[str, Any]]] = dict(passthrough_changes)
+            for norm_abs, target_uri in by_norm_abs.items():
+                edits = cleaned_edits_by_norm_abs.get(norm_abs, [])
                 if not edits:
                     continue
                 edits.sort(key=_sort_key)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from overrides import override
@@ -61,9 +62,10 @@ class CangjieLanguageServer(SolidLanguageServer):
         else:
             self._backend = CjlsBackend(self, resolved)
 
+        resolved_root = str(Path(repository_root_path).resolve(strict=False))
         super().__init__(
             config=config,
-            repository_root_path=repository_root_path,
+            repository_root_path=resolved_root,
             process_launch_info=None,
             language_id=self._backend.language_id,
             solidlsp_settings=solidlsp_settings,
