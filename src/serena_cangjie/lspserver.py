@@ -632,10 +632,11 @@ def _is_top_level_decl_at(text: str, line: int, u16_col: int, old_name: str) -> 
 
 
 _CLASS_OR_STRUCT_KINDS = frozenset({5, 23})
+_CTOR_SYMBOL_KINDS = frozenset({9, 12})
 
 
 def _extract_ctor_positions(sym: Mapping[str, Any]) -> list[tuple[int, int]]:
-    """Return ``(line, character)`` positions of explicit ``init`` constructor children."""
+    """Return ``(line, character)`` positions of explicit constructor children."""
     if sym.get("kind") not in _CLASS_OR_STRUCT_KINDS:
         return []
     children = sym.get("children")
@@ -646,9 +647,12 @@ def _extract_ctor_positions(sym: Mapping[str, Any]) -> list[tuple[int, int]]:
     for child in children:
         if not isinstance(child, Mapping):
             continue
+        kind = child.get("kind")
+        if kind not in _CTOR_SYMBOL_KINDS:
+            continue
         detail = str(child.get("detail") or "").lower()
-        name = str(child.get("name") or "")
-        if "constructor" not in detail and name != "init" and not name.startswith("init("):
+        detail_tokens = {tok.strip() for tok in detail.split(",") if tok.strip()}
+        if "constructor" not in detail_tokens and not (not detail_tokens and kind == 9):
             continue
         rng = child.get("selectionRange") or child.get("range")
         if not isinstance(rng, Mapping):
@@ -1192,7 +1196,18 @@ class OfficialLspServerBackend:
                 raise
             log.warning("request_definition failed for %s:%d:%d during import sync: %s", rel_path, line, column, exc)
             return [], False
-        return (defs if isinstance(defs, list) else []), True
+        if defs is None:
+            return [], True
+        if isinstance(defs, list):
+            return defs, True
+        log.warning(
+            "Unexpected request_definition response type for %s:%d:%d during import sync: %s",
+            rel_path,
+            line,
+            column,
+            type(defs).__name__,
+        )
+        return [], False
 
     def _safe_request_definition(self, rel_path: str, line: int, column: int) -> list[Any]:
         defs, _ok = self._safe_request_definition_with_status(rel_path, line, column)
@@ -1500,7 +1515,9 @@ class OfficialLspServerBackend:
                     cand_rel,
                     desc,
                     info["def_key"],
-                    allow_empty_fallback=self._is_module_reachable(cand_abs, info["def_abs"]),
+                    allow_empty_fallback=(
+                        decl_count == 1 and self._is_module_reachable(cand_abs, info["def_abs"])
+                    ),
                 ):
                     continue
                 seen.add(key)
@@ -1680,7 +1697,9 @@ class OfficialLspServerBackend:
                             cand_rel,
                             desc,
                             info["def_key"],
-                            allow_empty_fallback=self._is_module_reachable(cand_abs, info["def_abs"]),
+                            allow_empty_fallback=(
+                                decl_count == 1 and self._is_module_reachable(cand_abs, info["def_abs"])
+                            ),
                         ):
                             continue
                     text_edit = self._build_import_text_edit(

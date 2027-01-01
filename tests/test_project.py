@@ -2028,3 +2028,297 @@ def test_sdk106_class_references_merges_explicit_init_ctors(tmp_path: Path) -> N
         ("src/service/router.cj", 5, 12),
         ("src/service/router.cj", 6, 11),
     ]
+
+
+def test_extract_ctor_positions_filters_non_constructors_and_keeps_real_ctors(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend, _extract_ctor_positions
+    from serena_cangjie.project import path_to_file_uri
+
+    base_sym = {
+        "name": "Base",
+        "kind": 5,
+        "selectionRange": {"start": {"line": 2, "character": 13}},
+        "children": [
+            # Non-constructor field named `init` (sdk-ohos-1.2.1 real shape)
+            {
+                "name": "init",
+                "kind": 13,
+                "detail": "Int64, public",
+                "selectionRange": {"start": {"line": 3, "character": 16}},
+            },
+            # Real explicit constructor (sdk-ohos-1.2.1 real shape)
+            {
+                "name": "init(Int64): Base",
+                "kind": 12,
+                "detail": "public, constructor",
+                "selectionRange": {"start": {"line": 4, "character": 11}},
+            },
+            # Duplicate position for the same real constructor
+            {
+                "name": "init(Int64): Base",
+                "kind": 12,
+                "detail": "public, constructor",
+                "selectionRange": {"start": {"line": 4, "character": 11}},
+            },
+            # Backticked method `init` (sdk-ohos-1.2.1 real shape)
+            {
+                "name": "init(Int64, Int64): Int64",
+                "kind": 12,
+                "detail": "public",
+                "selectionRange": {"start": {"line": 5, "character": 17}},
+            },
+            # Detail contains "constructor" only as a substring, not a comma-delimited token
+            {
+                "name": "getInfo(): String",
+                "kind": 12,
+                "detail": "returns constructor info",
+                "selectionRange": {"start": {"line": 6, "character": 16}},
+            },
+            {
+                "name": "getMeta(): String",
+                "kind": 9,
+                "detail": "returns constructor info",
+                "selectionRange": {"start": {"line": 7, "character": 16}},
+            },
+            # Empty detail with non-9 kind (must NOT match on name alone)
+            {
+                "name": "init",
+                "kind": 12,
+                "detail": "",
+                "selectionRange": {"start": {"line": 8, "character": 11}},
+            },
+            {
+                "name": "init(String): Unit",
+                "kind": 12,
+                "detail": "",
+                "selectionRange": {"start": {"line": 9, "character": 11}},
+            },
+            # Wrong kind even if detail token is "constructor"
+            {
+                "name": "tag",
+                "kind": 13,
+                "detail": "constructor",
+                "selectionRange": {"start": {"line": 10, "character": 15}},
+            },
+            # Valid LSP SymbolKind.Constructor (9) with empty detail fallback
+            {
+                "name": "init(): Base",
+                "kind": 9,
+                "detail": "",
+                "selectionRange": {"start": {"line": 11, "character": 11}},
+            },
+            # Valid LSP SymbolKind.Constructor (9) with exact constructor token
+            {
+                "name": "init(String): Base",
+                "kind": 9,
+                "detail": "private, constructor",
+                "selectionRange": {"start": {"line": 12, "character": 12}},
+            },
+        ],
+    }
+    assert _extract_ctor_positions(base_sym) == [(4, 11), (11, 11), (12, 12)]
+
+    # Real PrimaryCtor shape from sdk-ohos-1.2.1
+    primary_sym = {
+        "name": "PrimaryCtor",
+        "kind": 5,
+        "selectionRange": {"start": {"line": 2, "character": 13}},
+        "children": [
+            {
+                "name": "x",
+                "kind": 13,
+                "detail": "Int64, public",
+                "selectionRange": {"start": {"line": 3, "character": 34}},
+            },
+            {
+                "name": "PrimaryCtor(Int64): PrimaryCtor",
+                "kind": 12,
+                "detail": "public, constructor",
+                "selectionRange": {"start": {"line": 3, "character": 11}},
+            },
+            {
+                "name": "PrimaryCtor(Int64): PrimaryCtor",
+                "kind": 12,
+                "detail": "public, constructor",
+                "selectionRange": {"start": {"line": 3, "character": 11}},
+            },
+        ],
+    }
+    assert _extract_ctor_positions(primary_sym) == [(3, 11)]
+
+    # Ensure augment_references never queries field/method `init` or substring detail symbols
+    root = tmp_path.resolve()
+    (root / "src").mkdir()
+    src = root / "src" / "base.cj"
+    src.write_text(
+        "package demo\n\n"
+        "public class Base {\n"
+        "    public let `init`: Int64\n"
+        "    public init(v: Int64) { this.`init` = v }\n"
+        "    public func `init`(a: Int64, b: Int64): Int64 { return a + b }\n"
+        "    public func getInfo(): String { return \"ok\" }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.return_value = False
+    fake_ls.open_file_buffers = {}
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    fake_ls.request_definition.return_value = [
+        {"relativePath": "src/base.cj", "range": {"start": {"line": 2, "character": 13}}}
+    ]
+    fake_doc_syms = MagicMock()
+    fake_doc_syms.get_all_symbols_and_roots.return_value = ([], [base_sym])
+    fake_ls.request_document_symbols.return_value = fake_doc_syms
+
+    queried: list[tuple[str, int, int]] = []
+    real_ctor_ref = {
+        "uri": path_to_file_uri(src),
+        "absolutePath": str(src),
+        "relativePath": "src/base.cj",
+        "range": {"start": {"line": 20, "character": 12}, "end": {"line": 20, "character": 16}},
+    }
+
+    def _base_refs(rel: str, line: int, col: int):
+        queried.append((rel.replace(os.sep, "/"), line, col))
+        if (line, col) == (4, 11):
+            return [real_ctor_ref]
+        return [
+            {
+                "uri": path_to_file_uri(src),
+                "absolutePath": str(src),
+                "relativePath": "src/base.cj",
+                "range": {"start": {"line": 30 + line, "character": 4}, "end": {"line": 30 + line, "character": 8}},
+            }
+        ]
+
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
+    merged = backend.augment_references("src/base.cj", 2, 13, [], base_refs_fn=_base_refs)
+    assert queried == [("src/base.cj", 4, 11), ("src/base.cj", 11, 11), ("src/base.cj", 12, 12)]
+    assert len(merged) == 3
+
+
+def test_safe_request_definition_with_status_non_list_responses(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+
+    repo = tmp_path.resolve()
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(repo)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_running.return_value = True
+    fake_ls.server = MagicMock(_process=None)
+    fake_ls.server.is_running.return_value = True
+
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
+
+    # None -> ([], True) (eligible for controlled empty-def fallback)
+    fake_ls.request_definition.return_value = None
+    assert backend._safe_request_definition_with_status("src/a.cj", 1, 0) == ([], True)
+
+    # list -> (defs, True)
+    sample_defs = [{"relativePath": "src/b.cj", "range": {"start": {"line": 2, "character": 13}}}]
+    fake_ls.request_definition.return_value = sample_defs
+    assert backend._safe_request_definition_with_status("src/a.cj", 1, 0) == (sample_defs, True)
+    fake_ls.request_definition.return_value = []
+    assert backend._safe_request_definition_with_status("src/a.cj", 1, 0) == ([], True)
+
+    # Unexpected non-list responses (dict / str) -> ([], False), must NOT trigger empty fallback
+    for bad_resp in ({"uri": "file:///x.cj"}, "unexpected-payload"):
+        fake_ls.request_definition.return_value = bad_resp
+        assert backend._safe_request_definition_with_status("src/a.cj", 1, 0) == ([], False)
+        assert (
+            backend._verify_descriptor_matches_def(
+                "src/a.cj",
+                {"line": 1, "start": 0},
+                (str(repo / "src/b.cj"), 2, 13),
+                allow_empty_fallback=True,
+            )
+            is False
+        )
+
+
+def test_empty_import_definition_fallback_disallowed_when_decl_count_is_zero(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from serena_cangjie.lspserver import OfficialLspServerBackend
+    from serena_cangjie.project import path_to_file_uri
+
+    root = tmp_path.resolve()
+    (root / "src" / "model").mkdir(parents=True)
+    (root / "src" / "cli").mkdir(parents=True)
+    # Ignored defining file yields decl_count == 0 during _scan_project_files.
+    def_file = root / "src" / "model" / "ghost.cj"
+    def_file.write_text("package demo.model\n\npublic class Ghost {}\n", encoding="utf-8")
+    cli_file = root / "src" / "cli" / "runner.cj"
+    cli_file.write_text(
+        "package demo.cli\n\nimport demo.model.Ghost\n\npublic func run(g: Ghost): Int64 { return 0 }\n",
+        encoding="utf-8",
+    )
+
+    fake_ls = MagicMock()
+    fake_ls.repository_root_path = str(root)
+    fake_ls.config.is_project_trusted = True
+    fake_ls.is_ignored_dirname.return_value = False
+    fake_ls.is_ignored_path.side_effect = lambda rel, **_kw: rel.replace(os.sep, "/").endswith("ghost.cj")
+    fake_ls.open_file_buffers = {}
+    fake_ls._resolve_file_uri.side_effect = lambda rel: path_to_file_uri(root / rel)
+    fake_doc_syms = MagicMock()
+    fake_doc_syms.get_all_symbols_and_roots.return_value = (
+        [],
+        [{"name": "Ghost", "kind": 5, "selectionRange": {"start": {"line": 2, "character": 13}}}],
+    )
+    fake_ls.request_document_symbols.return_value = fake_doc_syms
+    target_def = [
+        {
+            "relativePath": "src/model/ghost.cj",
+            "range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 18}},
+        }
+    ]
+    fake_ls.request_definition.side_effect = (
+        lambda rel, _line, _col: target_def if rel.replace(os.sep, "/").endswith("ghost.cj") else []
+    )
+
+    backend = OfficialLspServerBackend(fake_ls, resolved=MagicMock())
+    backend._record_module_roots_from_init_options(
+        {
+            "multiModuleOption": {
+                path_to_file_uri(root): {
+                    "name": "demo",
+                    "src_path": path_to_file_uri(root / "src"),
+                    "requires": {},
+                }
+            }
+        }
+    )
+
+    # Sanity check: decl_count is truly 0 while import candidate is still discovered in the same module.
+    decl_count, candidates = backend._scan_project_files("demo.model", "Ghost", {})
+    assert decl_count == 0
+    assert [c[2] for c in candidates] == ["src/cli/runner.cj"]
+    assert backend._is_module_reachable(str(cli_file), str(def_file)) is True
+
+    # Neither augment_references nor augment_rename_edit may fall back on empty import definition when decl_count == 0.
+    assert backend.augment_references("src/model/ghost.cj", 2, 13, []) == []
+
+    base_edit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": path_to_file_uri(def_file), "version": 1},
+                "edits": [
+                    {
+                        "range": {"start": {"line": 2, "character": 13}, "end": {"line": 2, "character": 18}},
+                        "newText": "Phantom",
+                    }
+                ],
+            }
+        ]
+    }
+    augmented = backend.augment_rename_edit("src/model/ghost.cj", 2, 13, "Phantom", base_edit)
+    assert [dc["textDocument"]["uri"] for dc in augmented["documentChanges"]] == [path_to_file_uri(def_file)]
