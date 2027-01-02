@@ -67,3 +67,72 @@ jobs:
           assert "cangjie = serena_cangjie:register" in entry_points, entry_points
           print("Wheel metadata and PEP 639 verification passed:", whls[0].name)
           PY
+
+  windows-real-sdk:
+    name: Windows real Cangjie SDK 1.2.1 (doctor/refs/rename/integration)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CANGJIE_SDK_VERSION: "1.2.1"
+      CANGJIE_SDK_SHA256: "35cc462a3cc3a560141e514f9ad4acf29d5fb7b98300978baf453bb7e0bd8aff"
+      CANGJIE_SDK_URL: "https://cangjie-lang.cn/v1/files/auth/downLoad?nsId=142267&fileName=cangjie-sdk-windows-x64-1.2.1.zip&objectKey=6af2eb3ce4bd101f57762f75"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Cache Cangjie SDK zip
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: .sdk-cache
+          key: cangjie-sdk-windows-x64-1.2.1-35cc462a
+
+      - name: Download official Cangjie SDK (Windows x64 1.2.1)
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .sdk-cache | Out-Null
+          Invoke-WebRequest -Uri $env:CANGJIE_SDK_URL -OutFile .sdk-cache\cangjie-sdk.zip
+          Get-Item .sdk-cache\cangjie-sdk.zip | Select-Object Name, Length
+
+      - name: Verify SDK SHA256 and extract
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash .sdk-cache\cangjie-sdk.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Host "SDK zip SHA256: $hash"
+          if ($hash -ne $env:CANGJIE_SDK_SHA256) { throw "SDK SHA256 mismatch: $hash" }
+          $dest = Join-Path $env:RUNNER_TEMP "cangjie-sdk"
+          Expand-Archive -Path .sdk-cache\cangjie-sdk.zip -DestinationPath $dest -Force
+          $sdkRoot = Join-Path $dest "cangjie"
+          $lsp = Join-Path $sdkRoot "tools\bin\LSPServer.exe"
+          if (-not (Test-Path $lsp)) { throw "LSPServer.exe not found at $lsp" }
+          if (-not (Test-Path (Join-Path $sdkRoot "envsetup.bat"))) { throw "envsetup.bat missing" }
+          "CANGJIE_HOME=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $sdkRoot "tools\bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          (Join-Path $sdkRoot "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "CANGJIE_HOME=$sdkRoot"
+
+      - name: Install package
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+
+      - name: Doctor with real SDK
+        shell: pwsh
+        run: serena-cangjie doctor
+
+      - name: Real SDK verify (cross-package refs/rename/consecutive/illegal-name/build)
+        shell: pwsh
+        run: |
+          python scripts/real_sdk_verify.py --sdk-root $env:CANGJIE_HOME --workdir (Join-Path $env:RUNNER_TEMP "sc-verify") --strict-illegal-name
+
+      - name: Integration tests with real SDK
+        shell: pwsh
+        run: pytest -m integration -v
