@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Rename target name validation (WEN-33)**: `request_rename_symbol_edit` now validates `new_name` at the adapter entry point, before any request reaches the language server. Previously neither backend checked the name, so `"Bad Name"`, `"123abc"`, `""`, `"class"` or `"a-b"` returned a full workspace edit that would leave the project uncompilable if applied (an empty name deletes the symbol). Illegal names now raise `SolidLSPException` with an actionable message and zero edits. Legal names follow the official developer guide: a Unicode (XID_Start) letter — Chinese identifiers included — or `_` plus at least one XID_Continue character, and must not be a Cangjie keyword (official keyword table, contextual keywords included conservatively); a lone `_` and backtick raw identifiers are rejected as rename targets.
+
 ## [0.1.0] - 2027-01-01
 
 Initial public release of `serena-cangjie`, distributed via PyPI and GitHub Releases (plus GitHub `git+https`).

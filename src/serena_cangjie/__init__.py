@@ -282,7 +282,15 @@ class CangjieLanguageServer(SolidLanguageServer):
         column: int,
         new_name: str,
     ) -> Any:
-        from .lspserver import count_workspace_edit_changes, ensure_non_empty_rename_edit
+        from .lspserver import (
+            count_workspace_edit_changes,
+            ensure_non_empty_rename_edit,
+            validate_rename_new_name,
+        )
+
+        # Reject illegal target names before touching the LS: upstream returns
+        # full edits for names like "Bad Name"/""/"class" (WEN-33).
+        validate_rename_new_name(new_name)
 
         def _once() -> Any:
             if self._backend.kind == "lspserver":

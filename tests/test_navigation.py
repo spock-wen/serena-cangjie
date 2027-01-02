@@ -3562,3 +3562,69 @@ def test_empty_rename_hints_case_insensitive_full_diags_and_cjls_and_read_crash(
             fn()
         assert "no edits were applied" not in str(e_read.value)
         assert "crashed during" in str(e_read.value)
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "Bad Name",
+        "123abc",
+        "",
+        "class",
+        "a-b",
+        "_",
+        "`if`",
+        "func",
+        "var",
+        "let",
+        "if",
+        "else",
+        "for",
+        "while",
+        "return",
+        "import",
+        "package",
+        "public",
+        "private",
+        "static",
+        "Int64",
+        "true",
+        "main",
+        "a b",
+        "a.b",
+        "a/b",
+        "9",
+        " name",
+        "name ",
+    ],
+)
+def test_validate_rename_new_name_rejects_illegal_names(bad_name: str) -> None:
+    from solidlsp.ls_exceptions import SolidLSPException
+
+    from serena_cangjie.lspserver import validate_rename_new_name
+
+    with pytest.raises(SolidLSPException, match="Invalid rename target name"):
+        validate_rename_new_name(bad_name)
+
+
+@pytest.mark.parametrize(
+    "good_name",
+    ["Waypoint", "WaypointDeep", "_abc", "__x", "a1_b2_c3", "abc_", "名字", "仓颉", "x"],
+)
+def test_validate_rename_new_name_accepts_legal_names(good_name: str) -> None:
+    from serena_cangjie.lspserver import validate_rename_new_name
+
+    validate_rename_new_name(good_name)  # must not raise
+
+
+def test_request_rename_symbol_edit_rejects_illegal_name_before_any_request() -> None:
+    from solidlsp.ls_exceptions import SolidLSPException
+
+    from serena_cangjie import CangjieLanguageServer
+
+    # Bypass __init__: validation must fire before the backend/LS is touched,
+    # so an uninitialized instance still rejects illegal names (WEN-33).
+    ls = CangjieLanguageServer.__new__(CangjieLanguageServer)
+    for bad_name in ("Bad Name", "123abc", "", "class", "a-b"):
+        with pytest.raises(SolidLSPException, match="Invalid rename target name"):
+            ls.request_rename_symbol_edit("src/game/level.cj", 5, 13, bad_name)

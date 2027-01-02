@@ -782,6 +782,124 @@ def _format_diagnostic_summary(
     return f"{prefix}file has {len(errors)} error diagnostic(s) (e.g. {'; '.join(parts)})"
 
 
+# Keyword table from the official Cangjie developer guide
+# (docs.cangjie-lang.cn, "关键字是不能作为标识符使用的特殊字符串" table).
+# Contextual keywords (public/private/open/...) are included: renaming a symbol
+# to one of them is rejected conservatively rather than risking uncompilable edits.
+CANGJIE_KEYWORDS = frozenset(
+    {
+        "as",
+        "abstract",
+        "break",
+        "Bool",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "Rune",
+        "do",
+        "else",
+        "enum",
+        "extend",
+        "for",
+        "func",
+        "false",
+        "finally",
+        "foreign",
+        "Float16",
+        "Float32",
+        "Float64",
+        "if",
+        "in",
+        "is",
+        "init",
+        "import",
+        "interface",
+        "Int8",
+        "Int16",
+        "Int32",
+        "Int64",
+        "IntNative",
+        "let",
+        "mut",
+        "main",
+        "macro",
+        "match",
+        "Nothing",
+        "open",
+        "operator",
+        "override",
+        "prop",
+        "public",
+        "package",
+        "private",
+        "protected",
+        "quote",
+        "redef",
+        "return",
+        "spawn",
+        "super",
+        "static",
+        "struct",
+        "synchronized",
+        "try",
+        "this",
+        "true",
+        "type",
+        "throw",
+        "This",
+        "unsafe",
+        "Unit",
+        "UInt8",
+        "UInt16",
+        "UInt32",
+        "UInt64",
+        "UIntNative",
+        "var",
+        "VArray",
+        "where",
+        "while",
+    }
+)
+
+
+def validate_rename_new_name(new_name: str) -> None:
+    """Raise SolidLSPException when ``new_name`` is not a legal Cangjie identifier.
+
+    Neither upstream backend validates the rename target name: LSPServer happily
+    returns a full workspace edit for "Bad Name", "123abc", "" or "class", and
+    applying it would leave the project uncompilable (an empty name deletes the
+    symbol). Validate at the adapter entry point, before any request is sent.
+
+    Legal ordinary identifiers per the official developer guide: an XID_Start
+    character (Unicode letters, including Chinese) followed by XID_Continue
+    characters, or "_" followed by at least one XID_Continue character; a lone
+    "_" is the wildcard, not an identifier. Keywords are rejected. Backtick raw
+    identifiers (e.g. "`if`") are not accepted as rename targets.
+    ``str.isidentifier`` approximates the XID rules closely enough for a guard.
+    """
+    if not isinstance(new_name, str) or not new_name:
+        raise SolidLSPException(
+            f"Invalid rename target name {new_name!r}: the new name must be a non-empty "
+            "Cangjie identifier (a letter or '_' followed by letters, digits or '_'); "
+            "no rename request was sent and no edits were applied."
+        )
+    if new_name in CANGJIE_KEYWORDS:
+        raise SolidLSPException(
+            f"Invalid rename target name {new_name!r}: '{new_name}' is a Cangjie keyword "
+            "and cannot be used as an identifier; choose a different name. "
+            "No rename request was sent and no edits were applied."
+        )
+    if new_name == "_" or not new_name.isidentifier():
+        raise SolidLSPException(
+            f"Invalid rename target name {new_name!r}: not a legal Cangjie identifier. "
+            "Use a letter (Unicode letters such as Chinese are allowed) or '_' followed "
+            "by letters, digits or '_' -- no spaces, hyphens, leading digits, or backtick "
+            "raw identifiers. No rename request was sent and no edits were applied."
+        )
+
+
 def ensure_non_empty_rename_edit(
     edit: Any,
     *,
