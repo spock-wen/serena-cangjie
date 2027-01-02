@@ -1912,7 +1912,7 @@ def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
         proc = getattr(ls.server, "_process", None)
         if proc is None:
             return None
-        sub = getattr(proc, "process", None) or getattr(proc, "_process", None)
+        sub = getattr(proc, "process", None) or getattr(proc, "_process", None) or getattr(proc, "_popen", None)
         pid = getattr(sub, "pid", None) or getattr(proc, "pid", None)
         if isinstance(pid, int):
             return pid
@@ -1943,7 +1943,7 @@ def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
     def _force_kill_pid(pid: int) -> None:
         if os.name == "nt":
             proc = getattr(ls.server, "_process", None)
-            sub = getattr(proc, "process", None) or getattr(proc, "_process", None)
+            sub = getattr(proc, "process", None) or getattr(proc, "_process", None) or getattr(proc, "_popen", None)
             if sub is not None and getattr(sub, "pid", None) == pid and callable(getattr(sub, "kill", None)):
                 sub.kill()
                 return
