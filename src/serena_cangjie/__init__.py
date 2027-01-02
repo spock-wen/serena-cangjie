@@ -419,6 +419,20 @@ class CangjieLanguageServer(SolidLanguageServer):
         validate_rename_new_name(new_name)
         self._validate_request_position("rename", relative_file_path, line, column)
 
+        # cjls v0.6.0 has no textDocument/rename handler (WEN-35). Fail with
+        # actionable guidance instead of a raw -32601 protocol error; the
+        # check is capability-driven so a future cjls with renameProvider
+        # passes through automatically.
+        if self._backend.kind == "cjls" and getattr(self._backend, "supports_rename", None) is False:
+            from solidlsp.ls_exceptions import SolidLSPException
+
+            from .cjls import CJLS_RENAME_UNSUPPORTED_HINT
+
+            raise SolidLSPException(
+                f"Rename at {relative_file_path}:{line + 1}:{column} -> '{new_name}' "
+                f"is not supported by the cjls backend. {CJLS_RENAME_UNSUPPORTED_HINT}"
+            )
+
         def _once() -> Any:
             if self._backend.kind == "lspserver":
                 self._backend.sync_file_system_changes()  # type: ignore[union-attr]
@@ -452,12 +466,28 @@ class CangjieLanguageServer(SolidLanguageServer):
                         )  # type: ignore[union-attr]
             return edit, old_name, diagnostic_summary, has_undeclared_type
 
-        edit, old_name, diagnostic_summary, has_undeclared_type = self._call_with_crash_fallback(
-            f"rename at {relative_file_path}:{line + 1}:{column} -> '{new_name}'",
-            _once,
-            is_write=True,
-            has_position=True,
-        )
+        try:
+            edit, old_name, diagnostic_summary, has_undeclared_type = self._call_with_crash_fallback(
+                f"rename at {relative_file_path}:{line + 1}:{column} -> '{new_name}'",
+                _once,
+                is_write=True,
+                has_position=True,
+            )
+        except Exception as exc:
+            # Capabilities unknown (e.g. rename before start): translate the
+            # raw -32601 'no handler' protocol error into the same guidance.
+            if self._backend.kind == "cjls":
+                from .cjls import CJLS_RENAME_UNSUPPORTED_HINT, is_cjls_rename_unsupported_error
+
+                if is_cjls_rename_unsupported_error(exc):
+                    from solidlsp.ls_exceptions import SolidLSPException
+
+                    raise SolidLSPException(
+                        f"Rename at {relative_file_path}:{line + 1}:{column} -> '{new_name}' "
+                        f"is not supported by the cjls backend. {CJLS_RENAME_UNSUPPORTED_HINT}",
+                        cause=exc if isinstance(exc, Exception) else None,
+                    ) from exc
+            raise
         return ensure_non_empty_rename_edit(
             edit,
             backend_kind=self._backend.kind,

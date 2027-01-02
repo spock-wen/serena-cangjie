@@ -20,6 +20,30 @@ if TYPE_CHECKING:
 log = logging.getLogger("serena_cangjie.cjls")
 
 CJLS_LOAD_TOKEN_PREFIX = "cjls/load/"
+CJLS_RENAME_UNSUPPORTED_HINT = (
+    "cjls does not implement textDocument/rename (verified with the v0.6.0 "
+    "prebuilt binary: no renameProvider in initialize capabilities, rename "
+    "requests fail with -32601 'no handler'; upstream ide4cj/cjls #205/#391). "
+    "No edits were applied. References, definition and document symbols work "
+    "on cjls; for rename use the official LSPServer on a trusted project "
+    '(ls_specific_settings.cangjie.backend: "lspserver"), or rename manually '
+    "verifying on-disk occurrence counts instead of grep batch-replacing."
+)
+
+
+def is_cjls_rename_unsupported_error(exc: BaseException) -> bool:
+    """True when an LSP error chain says cjls has no rename handler (-32601)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        text = str(cur)
+        if 'no handler for "textDocument/rename"' in text or (
+            "-32601" in text and "rename" in text
+        ):
+            return True
+        cur = getattr(cur, "cause", None) or cur.__cause__ or cur.__context__
+    return False
 DEFAULT_LOAD_TIMEOUT = 180.0
 
 
@@ -41,6 +65,17 @@ class CjlsBackend:
         self._ls = ls
         self._resolved = resolved
         self._loaded = threading.Event()
+        # Initialize capabilities from the live server; None until started.
+        # Rename support is capability-driven so a future cjls that adds
+        # renameProvider is allowed automatically (WEN-35).
+        self.server_capabilities: dict[str, Any] | None = None
+
+    @property
+    def supports_rename(self) -> bool | None:
+        """False only when live capabilities prove rename is absent."""
+        if self.server_capabilities is None:
+            return None
+        return bool(self.server_capabilities.get("renameProvider"))
 
     def is_ignored_dirname(self, dirname: str) -> bool:
         return dirname == "target"
@@ -129,6 +164,7 @@ class CjlsBackend:
         server = self._ls.server
         # Clear stale load state so stop()/start() restarts wait for fresh cjls indexing.
         self._loaded.clear()
+        self.server_capabilities = None
 
         def _noop(_params: Any) -> None:
             return None
@@ -164,6 +200,7 @@ class CjlsBackend:
         init_params = self._ls._create_initialize_params()
         init_response = server.send.initialize(init_params)
         capabilities = init_response.get("capabilities", {}) if isinstance(init_response, dict) else {}
+        self.server_capabilities = capabilities if isinstance(capabilities, dict) else {}
         log.info("cjls capabilities: %s", sorted(capabilities.keys()))
         server.notify.initialized({})
 

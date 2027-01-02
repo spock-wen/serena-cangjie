@@ -34,6 +34,16 @@ CJLS_INSTALL_GUIDANCE = (
     "SIGSEGV risk tracked in ide4cj/cjls #466."
 )
 
+CJLS_NO_RENAME_WARNING = (
+    "cjls (verified with the v0.6.0 prebuilt binary, the newest with release "
+    "binaries) does not implement textDocument/rename: its initialize "
+    "capabilities have no renameProvider and rename requests fail with "
+    "-32601 'no handler' (upstream ide4cj/cjls #205/#391). References, "
+    "definition and document symbols work on cjls; for rename use the "
+    "official LSPServer on a trusted project "
+    '(ls_specific_settings.cangjie.backend: "lspserver").'
+)
+
 GPL_NOTICE = (
     "serena-cangjie is MIT-licensed and only imports solidlsp interfaces; "
     "its runtime dependency serena-agent is licensed under GPL-3.0-or-later."

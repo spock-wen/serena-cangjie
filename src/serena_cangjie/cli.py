@@ -17,6 +17,7 @@ from typing import Any
 from . import __version__
 from .detect import (
     CJLS_INSTALL_GUIDANCE,
+    CJLS_NO_RENAME_WARNING,
     GPL_NOTICE,
     INDEX_SYNC_WARNING,
     MACRO_SECURITY_WARNING,
@@ -185,6 +186,8 @@ def collect_doctor_report(
             "With is_project_trusted=False and backend='auto', serena-cangjie fails closed: "
             "it selects cjls when installed and refuses to auto-start official LSPServer."
         )
+    if details.selected is not None and details.selected.kind == "cjls":
+        warnings.append(CJLS_NO_RENAME_WARNING)
     if details.cjls is None or details.system == "Darwin":
         warnings.append(CJLS_INSTALL_GUIDANCE)
     if details.home_mismatch:

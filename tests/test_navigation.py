@@ -3679,3 +3679,87 @@ def test_integration_skip_helper_keeps_cangjie_home_and_explains_scope(
     msg = str(exc_info.value)
     assert "CANGJIE_HOME" in msg
     assert "not installed on this machine" not in msg
+def test_cjls_rename_unsupported_guidance_wen35(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WEN-35: real cjls v0.6.0 has no renameProvider; adapter must explain, not raw -32601."""
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.settings import SolidLSPSettings
+
+    from serena_cangjie import CANGJIE_LS_ID, CangjieLanguageServer
+    from serena_cangjie.cjls import is_cjls_rename_unsupported_error
+
+    assert is_cjls_rename_unsupported_error(
+        SolidLSPException('Error (caused by no handler for "textDocument/rename" (-32601))')
+    )
+    assert not is_cjls_rename_unsupported_error(SolidLSPException("some other failure"))
+
+    repo = (tmp_path / "wen35_repo").resolve()
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "geo.cj").write_text(
+        "package demo\n\npublic class Geometries {\n    public func update(): Unit {}\n}\n",
+        encoding="utf-8",
+    )
+    cjls_bin = tmp_path / ("cjls.exe" if platform.system() == "Windows" else "cjls")
+    cjls_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if platform.system() != "Windows":
+        cjls_bin.chmod(cjls_bin.stat().st_mode | stat.S_IXUSR)
+    cfg = LanguageServerConfig(ls_id=CANGJIE_LS_ID, is_project_trusted=True)
+    settings = SolidLSPSettings(
+        solidlsp_dir=str(tmp_path / "solidlsp_wen35"),
+        project_data_path=str(tmp_path / "proj_data_wen35"),
+        ls_specific_settings={"cangjie": {"backend": "cjls", "ls_path": str(cjls_bin)}},
+    )
+    ls = CangjieLanguageServer(cfg, str(repo), settings)
+
+    # Live capabilities without renameProvider (as real cjls v0.6.0): precheck
+    # fires before any request reaches the server.
+    ls._backend.server_capabilities = {"referencesProvider": True}
+    assert ls._backend.supports_rename is False
+    sent: list[object] = []
+    monkeypatch.setattr(
+        SolidLanguageServer,
+        "request_rename_symbol_edit",
+        lambda *_a, **_kw: sent.append(1),
+    )
+    with pytest.raises(SolidLSPException) as exc_info:
+        ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    msg = str(exc_info.value)
+    assert "not supported by the cjls backend" in msg
+    assert "No edits were applied" in msg
+    assert "LSPServer" in msg
+    assert sent == []
+
+    # Capabilities unknown: raw -32601 from the server is translated.
+    ls._backend.server_capabilities = None
+    assert ls._backend.supports_rename is None
+
+    def _raise_no_handler(*_a: object, **_kw: object) -> object:
+        raise SolidLSPException('Error (caused by no handler for "textDocument/rename" (-32601))')
+
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", _raise_no_handler)
+    with pytest.raises(SolidLSPException) as exc_info2:
+        ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    assert "not supported by the cjls backend" in str(exc_info2.value)
+
+    # Future cjls with renameProvider: no precheck block.
+    ls._backend.server_capabilities = {"renameProvider": True}
+    assert ls._backend.supports_rename is True
+
+
+def test_doctor_warns_cjls_has_no_rename_wen35(tmp_path: Path) -> None:
+    cjls_exe = tmp_path / ("cjls.exe" if platform.system() == "Windows" else "cjls")
+    cjls_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if platform.system() != "Windows":
+        cjls_exe.chmod(cjls_exe.stat().st_mode | stat.S_IXUSR)
+    env = os.environ.copy()
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, "-P", "-m", "serena_cangjie.cli", "doctor", "--backend", "cjls",
+         "--ls-path", str(cjls_exe), "--json"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    warnings = json.loads(proc.stdout)["warnings"]
+    assert any("does not implement textDocument/rename" in w for w in warnings)
