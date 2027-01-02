@@ -2026,14 +2026,16 @@ def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
         _force_kill_pid(killed_pid)
 
         t0 = time.monotonic()
-        with pytest.raises((SolidLSPException, BrokenPipeError, ConnectionResetError, EOFError, OSError)):
+        with pytest.raises(SolidLSPException) as exc_info:
             ls.request_definition("src/app/main.cj", 4, 24)
         crash_detect_s = time.monotonic() - t0
-        assert crash_detect_s < 5.0, f"Crash detection took too long: {crash_detect_s:.2f}s"
+        assert crash_detect_s < 15.0, f"Crash detection + auto-restart took too long: {crash_detect_s:.2f}s"
+        crash_msg = str(exc_info.value)
+        assert getattr(exc_info.value, "_serena_cangjie_crash_fallback", False) is True
+        assert "restarted automatically" in crash_msg
+        assert "no edits were applied" not in crash_msg
 
-        # 3. Clean stop + start restarts LSPServer and restores cross-package navigation
-        ls.stop()
-        ls.start()
+        # 3. Auto-restarted LSPServer has a new PID and restores cross-package navigation without manual restart
         restarted_pid = _own_lsp_pid()
         assert isinstance(restarted_pid, int) and restarted_pid != killed_pid
 
@@ -3262,3 +3264,301 @@ def test_empty_rename_diagnostic_hints_are_case_specific() -> None:
     msg2 = str(e2.value)
     assert "No error diagnostics were reported" in msg2
     assert "definition/references first" in msg2
+
+
+def test_crash_fallback_concurrent_threads_restart_once_and_respect_user_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W30-01: concurrent crashes restart once; explicit stop() prevents auto-restart."""
+    import threading
+
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.ls_process import LanguageServerTerminatedException
+
+    ls = _make_ls_for_crash_test(tmp_path)
+    calls: list[str] = []
+    calls_lock = threading.Lock()
+    entered_stop = threading.Event()
+    release_stop = threading.Event()
+    both_crashed = threading.Barrier(2)
+
+    def _stop(*_a: object, **_kw: object) -> None:
+        with calls_lock:
+            calls.append("stop")
+        entered_stop.set()
+        release_stop.wait(timeout=5.0)
+
+    def _start(*_a: object, **_kw: object) -> object:
+        with calls_lock:
+            calls.append("start")
+        return ls
+
+    ls.stop = _stop  # type: ignore[method-assign]
+    ls.start = _start  # type: ignore[method-assign]
+
+    def _crash(*_a: object, **_kw: object) -> object:
+        both_crashed.wait(timeout=5.0)
+        raise SolidLSPException(
+            "rename boom",
+            cause=LanguageServerTerminatedException("stdout closed", None),
+        )
+
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", _crash)
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    assert entered_stop.wait(timeout=5.0)
+    time.sleep(0.05)
+    release_stop.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(errors) == 2
+    assert calls == ["stop", "start"], f"Expected single restart, got {calls}"
+    assert all("restarted automatically" in str(e) for e in errors)
+    assert all(getattr(e, "_serena_cangjie_crash_fallback", False) for e in errors)
+    assert ls._restart_gen == 1
+
+    # Explicit user stop() must suppress auto-restart and re-raise the original exception
+    ls2 = _make_ls_for_crash_test(tmp_path / "stop_case")
+    restart_calls: list[str] = []
+    monkeypatch.setattr(ls2, "_restart_after_crash", lambda: restart_calls.append("restart") or (True, ""))
+    ls2.server = types.SimpleNamespace(stop=lambda **_kw: None, is_running=lambda: False, _process=None)
+    ls2.stop()
+    ls2.server_started = True  # simulate in-flight request noticing dead server after stop()
+    monkeypatch.setattr(
+        SolidLanguageServer,
+        "request_definition",
+        lambda *_a, **_kw: (_ for _ in ()).throw(LanguageServerTerminatedException("stopped", None)),
+    )
+    with pytest.raises(LanguageServerTerminatedException):
+        ls2.request_definition("src/geo.cj", 0, 0)
+    assert restart_calls == []
+
+    # Calling start() clears _user_stopping so future crashes can auto-restart again
+    monkeypatch.setattr(SolidLanguageServer, "start", lambda self: setattr(self, "server_started", True) or self)
+    ls2.start()
+    with pytest.raises(SolidLSPException) as exc_after_start:
+        ls2.request_definition("src/geo.cj", 0, 0)
+    assert restart_calls == ["restart"]
+    assert getattr(exc_after_start.value, "_serena_cangjie_crash_fallback", False) is True
+
+
+def test_crash_restart_resets_open_file_buffers_without_keyerror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W30-02: crash restart resets open_file_buffers entries without clearing dict."""
+    import contextlib as _ctx
+
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.ls_process import LanguageServerTerminatedException
+
+    ls = _make_ls_for_crash_test(tmp_path)
+    uri = "file:///tmp/geo.cj"
+    buf = types.SimpleNamespace(
+        _is_open_in_ls=True,
+        version=7,
+        ref_count=0,
+        _read_file_modified_date_passed_to_ls=1234.5,
+    )
+    ls.open_file_buffers = {uri: buf}  # type: ignore[assignment]
+    saw_reset_before_start: dict[str, object] = {}
+
+    ls.stop = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    def _start(*_a: object, **_kw: object) -> object:
+        saw_reset_before_start["present"] = uri in ls.open_file_buffers
+        saw_reset_before_start["open"] = buf._is_open_in_ls
+        saw_reset_before_start["version"] = buf.version
+        saw_reset_before_start["mtime"] = buf._read_file_modified_date_passed_to_ls
+        return ls
+
+    ls.start = _start  # type: ignore[method-assign]
+
+    @_ctx.contextmanager
+    def _outer_open(_rel: str):
+        if buf.ref_count == 0:
+            ls.open_file_buffers[uri] = buf  # type: ignore[assignment]
+        buf.ref_count += 1
+        try:
+            yield buf
+        finally:
+            buf.ref_count -= 1
+            if buf.ref_count == 0:
+                del ls.open_file_buffers[uri]
+
+    ls.open_file = _outer_open  # type: ignore[method-assign]
+    ls._backend.augment_rename_edit = lambda _r, _l, _c, _n, edit: edit  # type: ignore[method-assign]
+    attempt = {"n": 0}
+
+    def _crash_once(*_a: object, **_kw: object) -> object:
+        attempt["n"] += 1
+        if attempt["n"] == 1:
+            raise SolidLSPException("boom", cause=LanguageServerTerminatedException("died", None))
+        return {"changes": {uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "x"}]}}
+
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", _crash_once)
+    with ls.open_file("src/geo.cj"):
+        with pytest.raises(SolidLSPException) as exc_info:
+            ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+        assert getattr(exc_info.value, "_serena_cangjie_crash_fallback", False) is True
+    assert saw_reset_before_start == {"present": True, "open": False, "version": 0, "mtime": None}
+    assert uri not in ls.open_file_buffers
+
+    # Subsequent request succeeds on the restarted session
+    res = ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    assert "changes" in res
+
+
+def test_terminated_error_chain_and_non_crash_isolation_and_no_swallow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-02: check .cause/__cause__/__context__, ignore local errors, never swallow fallback."""
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.ls_process import LanguageServerTerminatedException
+
+    from serena_cangjie.lspserver import _is_server_terminated_error
+
+    dead_ls = types.SimpleNamespace(
+        is_running=lambda: False,
+        server=types.SimpleNamespace(is_running=lambda: False, _process=None),
+    )
+
+    # Local errors must NOT be classified as LS crashes even when process is dead
+    assert _is_server_terminated_error(dead_ls, FileNotFoundError("missing local file")) is False
+    assert _is_server_terminated_error(dead_ls, ValueError("bad local arg")) is False
+
+    # Chained __cause__ must be checked even when .cause is a non-termination exception
+    e_with_cause = SolidLSPException("outer", cause=ValueError("inner"))
+    e_with_cause.__cause__ = LanguageServerTerminatedException("terminated via __cause__", None)
+    assert _is_server_terminated_error(dead_ls, e_with_cause) is True
+
+    # Chained __context__ must also be checked even when .cause is set
+    e_with_ctx = SolidLSPException("outer", cause=ValueError("inner"))
+    e_with_ctx.__context__ = BrokenPipeError("broken via __context__")
+    assert _is_server_terminated_error(dead_ls, e_with_ctx) is True
+
+    # Pre-wrapped _serena_cangjie_crash_fallback must not restart again and must not be swallowed
+    ls = _make_ls_for_crash_test(tmp_path)
+    ls.is_running = lambda: True  # type: ignore[method-assign]
+    ls.server = types.SimpleNamespace(is_running=lambda: True, _process=None)
+    restarts: list[str] = []
+    monkeypatch.setattr(ls, "_restart_after_crash", lambda: restarts.append("restart") or (True, ""))
+    fallback_exc = SolidLSPException("already wrapped")
+    fallback_exc._serena_cangjie_crash_fallback = True  # type: ignore[attr-defined]
+
+    def _raise_fallback(*_a: object, **_kw: object) -> object:
+        raise fallback_exc
+
+    monkeypatch.setattr(ls, "request_definition", _raise_fallback)
+    with pytest.raises(SolidLSPException) as caught_def:
+        ls._backend._safe_request_definition_with_status("src/geo.cj", 0, 0)
+    assert caught_def.value is fallback_exc
+    assert restarts == []
+
+    # _call_with_crash_fallback also lets pre-wrapped exceptions pass straight through
+    with pytest.raises(SolidLSPException) as caught_wrap:
+        ls._call_with_crash_fallback("definition test", _raise_fallback)
+    assert caught_wrap.value is fallback_exc
+    assert restarts == []
+
+
+def test_empty_rename_hints_case_insensitive_full_diags_and_cjls_and_read_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-03 & P2-04: full diag scan, case-insensitive match, cjls hint, read vs write crash copy."""
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+    from solidlsp.ls_process import LanguageServerTerminatedException
+
+    from serena_cangjie.lspserver import ensure_non_empty_rename_edit
+    from serena_cangjie.project import path_to_file_uri
+
+    base = dict(
+        relative_file_path="src/geo.cj",
+        line=3,
+        column=16,
+        new_name="updateRenamed",
+        old_name="update",
+    )
+
+    # Case-insensitive "Undeclared type" in diagnostic_summary
+    with pytest.raises(SolidLSPException) as e_ci:
+        ensure_non_empty_rename_edit(
+            {"documentChanges": None},
+            backend_kind="lspserver",
+            diagnostic_summary="file has 1 error diagnostic(s) (e.g. L4:10 code=66: Undeclared type name 'Foo')",
+            **base,
+        )
+    assert "if the build passes, this is an LSP indexing limitation" in str(e_ci.value)
+
+    # Non-undeclared diagnostic_summary hits elif diagnostic_summary branch
+    with pytest.raises(SolidLSPException) as e_other:
+        ensure_non_empty_rename_edit(
+            {"documentChanges": None},
+            backend_kind="lspserver",
+            diagnostic_summary="file has 1 error diagnostic(s) (e.g. L4:10 code=99: syntax mismatch)",
+            **base,
+        )
+    assert "This file has error diagnostics, so the server could not resolve the symbol." in str(e_other.value)
+
+    # cjls empty diagnostics must explain cjls does not publish diagnostics
+    with pytest.raises(SolidLSPException) as e_cjls:
+        ensure_non_empty_rename_edit(
+            {"documentChanges": None},
+            backend_kind="cjls",
+            diagnostic_summary="",
+            **base,
+        )
+    assert "cjls" in str(e_cjls.value)
+    assert "No error diagnostics were reported" not in str(e_cjls.value)
+    assert "does not publish diagnostics" in str(e_cjls.value)
+
+    # 4th error diagnostic (past limit=3) with "Undeclared type" must still select undeclared-type hint
+    ls = _make_ls_for_crash_test(tmp_path)
+    geo_uri = path_to_file_uri(Path(ls.repository_root_path) / "src" / "geo.cj")
+    ls._backend._record_diagnostics(
+        {
+            "uri": geo_uri,
+            "diagnostics": [
+                {"severity": 1, "code": 1, "range": {"start": {"line": 3, "character": 0}}, "message": "err one"},
+                {"severity": 1, "code": 2, "range": {"start": {"line": 3, "character": 1}}, "message": "err two"},
+                {"severity": 1, "code": 3, "range": {"start": {"line": 3, "character": 2}}, "message": "err three"},
+                {"severity": 1, "code": 66, "range": {"start": {"line": 3, "character": 3}}, "message": "Undeclared type name 'HiddenDep'"},
+            ],
+        }
+    )
+    monkeypatch.setattr(SolidLanguageServer, "request_rename_symbol_edit", lambda *_a, **_kw: {"documentChanges": None})
+    with pytest.raises(SolidLSPException) as e_fourth:
+        ls.request_rename_symbol_edit("src/geo.cj", 3, 16, "updateRenamed")
+    assert "if the build passes, this is an LSP indexing limitation" in str(e_fourth.value)
+
+    # Read operation crashes must not claim "no edits were applied"
+    ls.stop = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ls.start = lambda *_a, **_kw: ls  # type: ignore[method-assign]
+    boom = lambda *_a, **_kw: (_ for _ in ()).throw(LanguageServerTerminatedException("dead", None))
+    monkeypatch.setattr(SolidLanguageServer, "request_definition", boom)
+    monkeypatch.setattr(SolidLanguageServer, "request_references", boom)
+    monkeypatch.setattr(SolidLanguageServer, "request_document_symbols", boom)
+    monkeypatch.setattr(SolidLanguageServer, "request_full_symbol_tree", boom)
+    for fn in (
+        lambda: ls.request_definition("src/geo.cj", 0, 0),
+        lambda: ls.request_references("src/geo.cj", 0, 0),
+        lambda: ls.request_document_symbols("src/geo.cj"),
+        lambda: ls.request_full_symbol_tree(),
+    ):
+        with pytest.raises(SolidLSPException) as e_read:
+            fn()
+        assert "no edits were applied" not in str(e_read.value)
+        assert "crashed during" in str(e_read.value)

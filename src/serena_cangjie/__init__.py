@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Sequence
+import threading
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -60,6 +61,10 @@ class CangjieLanguageServer(SolidLanguageServer):
         # so bind config and backend strategy before calling super().__init__.
         self.config = config
         self._resolved_backend = resolved
+        self._restart_lock = threading.Lock()
+        self._restart_gen = 0
+        self._user_stopping = False
+        self._internal_restart_thread: int | None = None
         if resolved.kind == "lspserver":
             self._backend: OfficialLspServerBackend | CjlsBackend = OfficialLspServerBackend(self, resolved)
         else:
@@ -103,20 +108,46 @@ class CangjieLanguageServer(SolidLanguageServer):
     def _start_server(self) -> None:
         self._backend.start_server()
 
+    @override
+    def start(self) -> SolidLanguageServer:
+        if self._internal_restart_thread != threading.get_ident():
+            self._user_stopping = False
+        return super().start()
+
+    @override
+    def stop(self, shutdown_timeout: float = 2.0) -> None:
+        if self._internal_restart_thread != threading.get_ident():
+            self._user_stopping = True
+        super().stop(shutdown_timeout=shutdown_timeout)
+
     def _restart_after_crash(self) -> tuple[bool, str]:
         """Best-effort stop()/start() so a crashed LS does not poison later requests."""
+        tid = threading.get_ident()
+        prev_tid = self._internal_restart_thread
+        self._internal_restart_thread = tid
         try:
-            self.stop()
-        except Exception as exc:  # stop() is documented never to raise; be defensive
-            log.warning("stop() after LS crash failed: %s", exc)
-        try:
-            self.start()
-            return True, ""
-        except Exception as exc:
-            log.warning("Restart after LS crash failed: %s", exc)
-            return False, str(exc)
+            try:
+                self.stop()
+            except Exception as exc:  # stop() is documented never to raise; be defensive
+                log.warning("stop() after LS crash failed: %s", exc)
+            buffers = getattr(self, "open_file_buffers", None)
+            if isinstance(buffers, Mapping):
+                for buf in buffers.values():
+                    if buf is None:
+                        continue
+                    buf._is_open_in_ls = False
+                    buf.version = 0
+                    buf._read_file_modified_date_passed_to_ls = None
+            try:
+                self.start()
+                return True, ""
+            except Exception as exc:
+                log.warning("Restart after LS crash failed: %s", exc)
+                return False, str(exc)
+        finally:
+            self._internal_restart_thread = prev_tid
 
-    def _call_with_crash_fallback(self, label: str, fn: Any) -> Any:
+    def _call_with_crash_fallback(self, label: str, fn: Any, *, is_write: bool = False) -> Any:
         """Run ``fn``; on LS termination restart the session and raise an actionable error.
 
         Upstream LSPServer can crash on a single rename (e.g. macro-heavy files);
@@ -125,6 +156,7 @@ class CangjieLanguageServer(SolidLanguageServer):
         crash would just burn a second indexing cycle); the healed session lets
         the caller retry explicitly or move on to other symbols.
         """
+        gen_before = self._restart_gen
         try:
             return fn()
         except Exception as exc:
@@ -137,7 +169,15 @@ class CangjieLanguageServer(SolidLanguageServer):
             if not getattr(self, "server_started", False) or not _is_server_terminated_error(self, exc):
                 raise
             backend_label = "official LSPServer" if self._backend.kind == "lspserver" else self._backend.kind
-            restarted, restart_error = self._restart_after_crash()
+            with self._restart_lock:
+                if self._user_stopping:
+                    raise
+                if self._restart_gen != gen_before:
+                    restarted, restart_error = True, ""
+                else:
+                    restarted, restart_error = self._restart_after_crash()
+                    if restarted:
+                        self._restart_gen += 1
             if restarted:
                 session_note = (
                     "The LS session was restarted automatically, so later requests can proceed; "
@@ -148,11 +188,21 @@ class CangjieLanguageServer(SolidLanguageServer):
                     f"Automatic restart failed ({restart_error}); restart the LS session manually "
                     "before further requests."
                 )
+            if is_write:
+                outcome = "no edits were applied."
+                tail = (
+                    "This is an upstream language server limitation (often macro packages or types "
+                    "the server cannot load); run 'cjpm build' to check the project, and rename "
+                    "manually verifying on-disk occurrence counts instead of grep batch-replacing."
+                )
+            else:
+                outcome = "the request failed before completing."
+                tail = (
+                    "This is an upstream language server limitation (often macro packages or types "
+                    "the server cannot load); run 'cjpm build' to check the project and retry."
+                )
             wrapped = SolidLSPException(
-                f"{backend_label} crashed during {label}; no edits were applied. {session_note} "
-                "This is an upstream language server limitation (often macro packages or types "
-                "the server cannot load); run 'cjpm build' to check the project, and rename "
-                "manually verifying on-disk occurrence counts instead of grep batch-replacing.",
+                f"{backend_label} crashed during {label}; {outcome} {session_note} {tail}",
                 cause=exc if isinstance(exc, Exception) else None,
             )
             wrapped._serena_cangjie_crash_fallback = True  # type: ignore[attr-defined]
@@ -244,6 +294,7 @@ class CangjieLanguageServer(SolidLanguageServer):
             )
             old_name: str | None = None
             diagnostic_summary = ""
+            has_undeclared_type = False
             diag_gen_before: int | None = None
             with open_ctx:
                 if self._backend.kind == "lspserver":
@@ -261,19 +312,26 @@ class CangjieLanguageServer(SolidLanguageServer):
                             after_generation=diag_gen_before,
                             wait_timeout=0.5,
                         )  # type: ignore[union-attr]
-            return ensure_non_empty_rename_edit(
-                edit,
-                backend_kind=self._backend.kind,
-                relative_file_path=relative_file_path,
-                line=line,
-                column=column,
-                new_name=new_name,
-                old_name=old_name,
-                diagnostic_summary=diagnostic_summary,
-            )
+                        has_undeclared_type = self._backend.has_undeclared_type_diagnostics(
+                            relative_file_path
+                        )  # type: ignore[union-attr]
+            return edit, old_name, diagnostic_summary, has_undeclared_type
 
-        return self._call_with_crash_fallback(
-            f"rename at {relative_file_path}:{line + 1}:{column} -> '{new_name}'", _once
+        edit, old_name, diagnostic_summary, has_undeclared_type = self._call_with_crash_fallback(
+            f"rename at {relative_file_path}:{line + 1}:{column} -> '{new_name}'",
+            _once,
+            is_write=True,
+        )
+        return ensure_non_empty_rename_edit(
+            edit,
+            backend_kind=self._backend.kind,
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+            new_name=new_name,
+            old_name=old_name,
+            diagnostic_summary=diagnostic_summary,
+            has_undeclared_type=has_undeclared_type,
         )
 
 

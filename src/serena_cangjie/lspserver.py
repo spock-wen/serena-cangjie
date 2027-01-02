@@ -180,12 +180,15 @@ def _make_terminated_exception(ls: Any, message: str) -> SolidLSPException:
 
 def _is_server_terminated_error(ls: Any, exc: BaseException) -> bool:
     """Return True when ``exc`` reflects a terminated/broken language server connection."""
-    if not _is_ls_alive(ls):
-        return True
-    cur: BaseException | None = exc
+    stack: list[BaseException] = [exc]
     seen: set[int] = set()
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
+    has_lsp_or_io_error = False
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
         if isinstance(
             cur,
             (
@@ -197,14 +200,19 @@ def _is_server_terminated_error(ls: Any, exc: BaseException) -> bool:
             ),
         ):
             return True
-        if isinstance(cur, SolidLSPException) and cur.is_language_server_terminated():
-            return True
-        next_cause = getattr(cur, "cause", None)
-        if isinstance(next_cause, BaseException):
-            cur = next_cause
-            continue
-        cur = cur.__cause__
-    return False
+        if isinstance(cur, SolidLSPException):
+            has_lsp_or_io_error = True
+            if cur.is_language_server_terminated():
+                return True
+        elif isinstance(cur, OSError) and not isinstance(
+            cur, (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError)
+        ):
+            has_lsp_or_io_error = True
+        for attr in ("cause", "__cause__", "__context__"):
+            nxt = getattr(cur, attr, None)
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                stack.append(nxt)
+    return has_lsp_or_io_error and not _is_ls_alive(ls)
 
 
 def _wait_event_while_running(
@@ -784,6 +792,7 @@ def ensure_non_empty_rename_edit(
     new_name: str,
     old_name: str | None = None,
     diagnostic_summary: str = "",
+    has_undeclared_type: bool = False,
 ) -> Any:
     """Raise SolidLSPException when a rename response contains zero actionable edits."""
     if count_workspace_edit_changes(edit) > 0:
@@ -797,7 +806,7 @@ def ensure_non_empty_rename_edit(
     detail_parts = [f"upstream returned {payload_desc}"]
     if diagnostic_summary:
         detail_parts.append(diagnostic_summary)
-    if "undeclared type" in diagnostic_summary:
+    if has_undeclared_type or "undeclared type" in diagnostic_summary.lower():
         hint = (
             "The language server could not resolve type(s) in this file. Run 'cjpm build' first: "
             "if the build fails, fix the missing/unbuilt dependencies (including macro packages); "
@@ -812,6 +821,12 @@ def ensure_non_empty_rename_edit(
             "This file has error diagnostics, so the server could not resolve the symbol. "
             "Fix the diagnostics (run 'cjpm build' to check), then retry; verify replaced "
             "occurrences on disk after renaming."
+        )
+    elif backend_kind == "cjls":
+        hint = (
+            "The cjls backend does not publish diagnostics to this adapter, so no "
+            "diagnostics are available here. Check the position is on the symbol declaration "
+            "(definition/references first), verify replaced occurrences on disk, and run 'cjpm build'."
         )
     else:
         hint = (
@@ -1425,7 +1440,11 @@ class OfficialLspServerBackend:
             opened = False
             return True
         except Exception as exc:
-            if _is_server_terminated_error(self._ls, exc):
+            if (
+                getattr(exc, "_serena_cangjie_crash_fallback", False)
+                or _is_server_terminated_error(self._ls, exc)
+                or not _is_ls_alive(self._ls)
+            ):
                 raise
             log.warning("Failed to push full-text sync for %s: %s", abs_path, exc)
             return False
@@ -1528,7 +1547,11 @@ class OfficialLspServerBackend:
                 try:
                     self._ls.server.notify.did_change_watched_files({"changes": deleted_changes})
                 except Exception as exc:
-                    if _is_server_terminated_error(self._ls, exc):
+                    if (
+                        getattr(exc, "_serena_cangjie_crash_fallback", False)
+                        or _is_server_terminated_error(self._ls, exc)
+                        or not _is_ls_alive(self._ls)
+                    ):
                         raise
                     log.warning("Failed to send deleted file notifications to LSPServer: %s", exc)
                 else:
@@ -1609,6 +1632,19 @@ class OfficialLspServerBackend:
             diags = list(self._diagnostics_by_file.get(key, ()))
         return _format_diagnostic_summary(diags, line, cached=is_cached)
 
+    def has_undeclared_type_diagnostics(self, relative_file_path: str) -> bool:
+        """Return True if any error diagnostic for the file mentions 'undeclared type' (case-insensitive)."""
+        abs_path = _resolve_abs_path_str(os.path.join(self._ls.repository_root_path, relative_file_path))
+        key = _norm_abs_key(abs_path, case_insensitive=self._case_insensitive)
+        with self._diagnostics_cond:
+            diags = list(self._diagnostics_by_file.get(key, ()))
+        return any(
+            isinstance(d, dict)
+            and d.get("severity") == 1
+            and "undeclared type" in str(d.get("message", "")).lower()
+            for d in diags
+        )
+
     def _get_open_buffer_map(self) -> dict[str, tuple[str, str]]:
         """Return ``{norm_abs_key: (abs_path, contents)}`` for in-memory SolidLSP buffers."""
         buffers = getattr(self._ls, "open_file_buffers", None)
@@ -1687,7 +1723,11 @@ class OfficialLspServerBackend:
         try:
             defs = self._ls.request_definition(rel_path, line, column)
         except Exception as exc:
-            if _is_server_terminated_error(self._ls, exc):
+            if (
+                getattr(exc, "_serena_cangjie_crash_fallback", False)
+                or _is_server_terminated_error(self._ls, exc)
+                or not _is_ls_alive(self._ls)
+            ):
                 raise
             log.warning("request_definition failed for %s:%d:%d during import sync: %s", rel_path, line, column, exc)
             return [], False
@@ -1757,7 +1797,11 @@ class OfficialLspServerBackend:
             try:
                 doc_symbols = self._ls.request_document_symbols(def_rel)
             except Exception as exc:
-                if _is_server_terminated_error(self._ls, exc):
+                if (
+                    getattr(exc, "_serena_cangjie_crash_fallback", False)
+                    or _is_server_terminated_error(self._ls, exc)
+                    or not _is_ls_alive(self._ls)
+                ):
                     raise
                 if _is_outside_workspace_error(exc):
                     if not _lexical_top_level_ok():
@@ -1977,7 +2021,11 @@ class OfficialLspServerBackend:
                     try:
                         ctor_refs = base_refs_fn(info["def_rel"], cln, cch)
                     except Exception as exc:
-                        if _is_server_terminated_error(self._ls, exc):
+                        if (
+                            getattr(exc, "_serena_cangjie_crash_fallback", False)
+                            or _is_server_terminated_error(self._ls, exc)
+                            or not _is_ls_alive(self._ls)
+                        ):
                             raise
                         log.warning(
                             "request_references failed for constructor %s:%d:%d: %s",
