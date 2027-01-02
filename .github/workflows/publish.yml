@@ -1,0 +1,166 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g. v0.1.0)
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and verify distributions
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+
+    steps:
+      - name: Resolve and validate target tag
+        id: target
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG'; expected v<semver> (e.g. v0.1.0)." >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.target.outputs.tag }}
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify pyproject.toml version matches tag
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.target.outputs.version }}
+          TARGET_TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, tomllib
+
+          expected = os.environ["EXPECTED_VERSION"]
+          tag = os.environ["TARGET_TAG"]
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          actual = data["project"]["version"]
+          assert actual == expected, (
+              f"pyproject.toml version '{actual}' does not match tag '{tag}' ('{expected}')"
+          )
+          print(f"Verified pyproject.toml version '{actual}' matches tag '{tag}'.")
+          PY
+
+      - name: Install package and dev/build tools
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build pytest twine
+          python -m pip install -e ".[dev]"
+
+      - name: Run unit tests (SDK-free)
+        run: pytest -m "not integration" -v
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Check distributions with twine
+        shell: bash
+        run: twine check dist/*
+
+      - name: Verify wheel metadata and PEP 639 compliance
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, zipfile
+
+          expected_version = os.environ["EXPECTED_VERSION"]
+          whls = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(whls) == 1, f"Expected 1 wheel, got {whls}"
+          with zipfile.ZipFile(whls[0]) as zf:
+              names = zf.namelist()
+              meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+              ep_name = next(n for n in names if n.endswith(".dist-info/entry_points.txt"))
+              metadata = zf.read(meta_name).decode("utf-8")
+              entry_points = zf.read(ep_name).decode("utf-8")
+
+          assert f"Version: {expected_version}" in metadata.splitlines(), metadata
+          assert "License-Expression: MIT" in metadata, metadata
+          assert "License :: OSI Approved" not in metadata, f"PEP 639 conflict in METADATA:\n{metadata}"
+          assert "Requires-Python: >=3.11" in metadata, metadata
+          assert "serena-agent<3,>=2.1.0" in metadata, metadata
+          assert "overrides" in metadata, metadata
+          assert "Project-URL: Homepage, https://github.com/spock-wen/serena-cangjie" in metadata, metadata
+          assert "Project-URL: Repository, https://github.com/spock-wen/serena-cangjie" in metadata, metadata
+          assert "Project-URL: Issues, https://github.com/spock-wen/serena-cangjie/issues" in metadata, metadata
+          assert "[solidlsp.language_server_registration]" in entry_points, entry_points
+          assert "cangjie = serena_cangjie:register" in entry_points, entry_points
+          print("Wheel metadata and PEP 639 verification passed:", whls[0].name)
+          PY
+
+      - name: Upload distribution artifacts for PyPI
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dists
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/serena-cangjie
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dists
+          path: dist
+
+      - name: Verify dist directory contains only wheel and sdist
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+
+          files = sorted(p for p in pathlib.Path("dist").iterdir() if p.is_file())
+          dirs = [p for p in pathlib.Path("dist").iterdir() if p.is_dir()]
+          assert not dirs, f"Unexpected subdirectories in dist/: {dirs}"
+          names = [p.name for p in files]
+          assert names and all(n.endswith((".whl", ".tar.gz")) for n in names), (
+              f"dist/ must contain only .whl and .tar.gz files, got: {names}"
+          )
+          assert sum(n.endswith(".whl") for n in names) == 1, names
+          assert sum(n.endswith(".tar.gz") for n in names) == 1, names
+          print("Verified dist/ contents for PyPI:", names)
+          PY
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

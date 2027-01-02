@@ -5,15 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2027-01-01
+
+Initial public release of `serena-cangjie`, distributed via PyPI and GitHub Releases (plus GitHub `git+https`).
 
 ### Fixed
 
-- **LSP crash fallback (WEN-30)**: When the language server crashes during rename/references/definition/document-symbols/full-symbol-tree (e.g. `HalftonePass.render`/`Geometries.update` on three-cj), the adapter now restarts the session automatically so later requests do not fail with Broken pipe, and raises an actionable `SolidLSPException` naming the request, stating no edits were applied, instead of a raw params dump. The crashing request is not retried automatically. Empty-rename diagnostics now distinguish undeclared-type (build passes = LSP indexing limitation, check `multiModuleOption`/`targetLib`, do not grep batch-replace) from no-diagnostics (check position/definition first). Verified: three-cj `Geometries.update` crash -> auto-restart -> next document-symbols request succeeds; unit tests 99 passed.
-
-## [0.1.0] - 2027-01-01
-
-Initial public release of `serena-cangjie`, distributed via GitHub Releases and GitHub `git+https` (not yet published to PyPI).
+- **LSP crash fallback and empty-rename hints (WEN-30)**: When the language server crashes during rename/references/definition/document-symbols/full-symbol-tree (e.g. `HalftonePass.render`/`Geometries.update` on three-cj), the adapter serializes automatic session restart with a lock and generation counter (preventing duplicate restarts on concurrent crashes and suppressing auto-restart during explicit `stop()`), resets `open_file_buffers` entries in place without clearing the dict (avoiding `KeyError` on outer `open_file` exit), inspects `.cause`/`__cause__`/`__context__` without misclassifying unrelated local errors as crashes, prevents backend catch sites from swallowing wrapped crash exceptions, and distinguishes `rename` crashes ("no edits were applied") from read crashes ("the request failed before completing"). The crashing request is not retried automatically. Empty-rename errors scan full error diagnostics case-insensitively to distinguish undeclared types (build passes = LSP indexing limitation, check `multiModuleOption`/`targetLib`, do not grep batch-replace), other diagnostics, `cjls` (which does not publish diagnostics), and no-diagnostics cases.
 
 ### Added
 
@@ -27,7 +25,7 @@ Initial public release of `serena-cangjie`, distributed via GitHub Releases and 
 - **Empty/null rename edit guard (`#1` / WEN-27)**: Validates rename responses for both `LSPServer` and `cjls`; on 0-edit / `documentChanges: null`, waits on monotonic per-file diagnostics generations and raises `SolidLSPException` with error diagnostics/codes (marking cached fallbacks explicitly) instead of returning empty edits silently or triggering Serena's `TypeError`, with matching `doctor` guidance.
 - **External disk-write index synchronization (`#2` / WEN-28)**: Declares `capabilities.workspace.didChangeWatchedFiles` for both backends and tracks `(st_mtime_ns, st_size, st_ino)` across allowed roots in `LSPServer` (with `.cj`, allowed-root, ignored-directory, traversal, and symlink admission filtering), serially pushing monotonic full-text `didOpen` → `didChange` → `didSave` → `didClose` cycles for externally created/changed `.cj` files and `didChangeWatchedFiles(Deleted)` for deleted files (with retry-on-failure snapshot commits, `open_file_buffers` deferral, single-scan `request_full_symbol_tree()`, and `doctor` guidance).
 - **Diagnostics CLI**: Ships `serena-cangjie` (`--version`, `doctor`, `doctor --backend`, `doctor --ls-path`, `doctor --project`, `doctor --untrusted`, `doctor --json`) with concise single-line errors without raw Python tracebacks by default (`--debug` or `SERENA_CANGJIE_DEBUG=1` to re-raise tracebacks) and actionable setup guidance when backends are missing.
-- **Packaging and CI**: MIT-licensed package (`License-Expression: MIT`, PEP 639 compliant, `Requires-Python: >=3.11`) with GitHub Actions matrix testing, PEP 517 build, `twine check`, and wheel metadata checks across Linux, macOS, and Windows on Python 3.11 and 3.13.
+- **Packaging and CI**: MIT-licensed package (`License-Expression: MIT`, PEP 639 compliant, `Requires-Python: >=3.11`) with GitHub Actions matrix testing, PEP 517 build, `twine check`, and wheel metadata checks across Linux, macOS, and Windows on Python 3.11 and 3.13, plus OIDC Trusted Publishing to PyPI (`.github/workflows/publish.yml`).
 
 ### Security
 
@@ -38,7 +36,7 @@ Initial public release of `serena-cangjie`, distributed via GitHub Releases and 
 ### Verified
 
 - **CI**: GitHub Actions run `53089809701` on `44a16fd9` (initial `v0.1.0` baseline) passed **6/6** jobs (`ubuntu-latest`, `macos-latest`, `windows-latest` × Python `3.11`, `3.13`).
-- **Tests**: **106/106** tests passed locally on `ecdec98d` (`95` SDK-free unit tests + `11` live integration tests against `sdk-ohos-1.2.1`, including `poll_and_notify` mixed-batch recovery and `F-01`–`F-04` regressions, up from `86/86` on `44a16fd9`).
+- **Tests**: **114/114** tests passed locally (`103` SDK-free unit tests + `11` live integration tests against `sdk-ohos-1.2.1`, `46.12s`, 0 failures / errors / skips; including `poll_and_notify` mixed-batch recovery, `F-01`–`F-04` regressions, and WEN-30 concurrency/buffer-reset/error-chain/hint regressions, up from `106/106` on `ecdec98d` and `86/86` on `44a16fd9`).
 - **Three-platform real-machine matrix** (macOS arm64 `27.3`, Linux x64 Ubuntu 20.04 / glibc 2.31, Windows 11 x64 `NT 10.0.26300`):
   - **Official SDK `1.0.6` LTS + `LSPServer`** (SHA256-verified, re-run on `44a16fd9` after `D1` fix): single-package (`refs 1/1`, `rename 2/2`), multi-package (`refs 8/8`, `rename 9/9` including explicit `import demo.model.Waypoint`), `cjpm build 0/0`, and `doctor` `rc=0` passed on all three platforms.
   - **Desktop SDK `1.2.1` + `LSPServer`** (SHA256-verified on `3d3f26d6`): single-package (`smoke`, `cjpm build 0/0`) and multi-package (`refs 8/8`, `rename 9/9`, `cjpm build 0/0`) passed on all three platforms (plus macOS `sdk-ohos-1.2.1` and Windows preinstalled `1.1.3` single-package).
@@ -59,4 +57,3 @@ Initial public release of `serena-cangjie`, distributed via GitHub Releases and 
 - Only `solidlsp.language_server_registration` is supported (not unmerged Serena PR #1904's `serena.language_servers`).
 - The WEN-27 rename guard intercepts **0-edit / `documentChanges: null`** responses only and does not automatically detect partial edits; verify on-disk replacement counts and run `cjpm build` after renames.
 - WEN-28 file synchronization defers external changes for files currently open in `open_file_buffers` until closed, and same-length in-place overwrites within a coarse filesystem timestamp tick sharing identical `(st_mtime_ns, st_size, st_ino)` metadata may miss detection (restart the LS session and verify with `cjpm build`).
-- `v0.1.0` is released on GitHub Releases and GitHub `git+https` only (not yet published to PyPI).
