@@ -17,6 +17,8 @@ jobs:
   build:
     name: Build and verify distributions
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
 
     steps:
