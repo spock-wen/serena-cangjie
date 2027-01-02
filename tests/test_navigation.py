@@ -386,6 +386,28 @@ def test_cjls_progress_wait_and_binary_source_roots_and_timeout_alignment() -> N
     assert elapsed < 2.0
 
 
+def _resolve_real_lspserver_or_skip():  # type: ignore[no-untyped-def]
+    """Resolve the real SDK LSPServer for integration tests, or skip honestly.
+
+    Keeps CANGJIE_HOME/CANGJIE_SDK_HOME/CANGJIE_PATH in play: these tests used
+    to delete them and only probe PATH/common locations, so an SDK installed
+    in a non-standard place (reachable only via CANGJIE_HOME) always skipped
+    with a misleading "SDK not installed" message (WEN-34).
+    """
+    from serena_cangjie.detect import resolve_backend
+
+    try:
+        return resolve_backend(backend="lspserver")
+    except FileNotFoundError as exc:
+        first_line = str(exc).splitlines()[0] if str(exc) else "no details"
+        pytest.skip(
+            "Official Cangjie LSPServer not found via CANGJIE_HOME/CANGJIE_SDK_HOME/"
+            "CANGJIE_PATH, PATH, or common install locations; if the SDK is installed "
+            "elsewhere, set CANGJIE_HOME to the SDK root and rerun. "
+            f"Resolver said: {first_line}"
+        )
+
+
 def _list_lspserver_pids() -> set[int]:
     if os.name == "nt":
         return set()
@@ -411,15 +433,8 @@ def test_real_lspserver_navigation_smoke(monkeypatch: pytest.MonkeyPatch, tmp_pa
     from solidlsp.ls_config import LanguageServerConfig
     from solidlsp.settings import SolidLSPSettings
 
-    from serena_cangjie.detect import resolve_backend
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
 
     proj = (tmp_path / "smoke_proj").resolve()
     (proj / "src").mkdir(parents=True)
@@ -522,15 +537,9 @@ def test_real_lspserver_multi_package_nav_refs_and_rename(
     from solidlsp.ls_config import LanguageServerConfig
     from solidlsp.settings import SolidLSPSettings
 
-    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.detect import build_lspserver_env
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
 
     proj = (tmp_path / "multipkg_demo").resolve()
@@ -780,15 +789,9 @@ def test_real_lspserver_overload_rename_preserves_shared_import(
     from serena.project import Project
     from serena.symbol import LanguageServerSymbolRetriever
 
-    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.detect import build_lspserver_env
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
 
     proj = (tmp_path / "overload_edge").resolve()
@@ -921,15 +924,9 @@ def test_real_lspserver_alias_import_rename_preserves_alias_bindings(
     from serena.project import Project
     from serena.symbol import LanguageServerSymbolRetriever
 
-    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.detect import build_lspserver_env
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
 
     proj = (tmp_path / "routeapp_alias").resolve()
@@ -1261,15 +1258,9 @@ def test_real_lspserver_no_root_manifest_multi_subdir_repo(
     from serena.project import Project
     from serena.symbol import LanguageServerSymbolRetriever
 
-    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.detect import build_lspserver_env
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
 
     paths = _make_multi_subdir_fixture((tmp_path / "yilu_like").resolve())
@@ -1337,16 +1328,10 @@ def test_real_lspserver_external_path_dep_refs_and_rename(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID
-    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.detect import build_lspserver_env
     from serena_cangjie.project import path_to_file_uri
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
 
     paths = _make_multi_subdir_fixture((tmp_path / "ext_dep_repo").resolve())
@@ -1417,15 +1402,9 @@ def test_real_lspserver_symlink_project_root(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID
-    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.detect import build_lspserver_env
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
 
     real_dir = (tmp_path / "real_sym_proj").resolve()
@@ -1905,15 +1884,8 @@ def test_real_lspserver_sigkill_fast_fail_and_restart_recovery(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID
-    from serena_cangjie.detect import resolve_backend
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    _resolve_real_lspserver_or_skip()
 
     proj = (tmp_path / "restart_proj").resolve()
     (proj / "src" / "model").mkdir(parents=True)
@@ -2326,15 +2298,8 @@ def test_real_lspserver_rename_unresolved_param_type_raises_actionable_error(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID
-    from serena_cangjie.detect import resolve_backend
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
     cjc_ver = _detect_sdk_cjc_version(resolved.sdk_root)
 
@@ -2536,15 +2501,9 @@ def test_real_lspserver_consecutive_external_write_renames_same_session(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID
-    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.detect import build_lspserver_env
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
 
     proj = (tmp_path / "wen28_live").resolve()
@@ -3026,16 +2985,10 @@ def test_real_lspserver_poll_and_notify_mixed_batch_recovery(
     from solidlsp.settings import SolidLSPSettings
 
     from serena_cangjie import CANGJIE_LS_ID
-    from serena_cangjie.detect import build_lspserver_env, resolve_backend
+    from serena_cangjie.detect import build_lspserver_env
     from serena_cangjie.project import path_to_file_uri
 
-    for var in ("CANGJIE_HOME", "CANGJIE_SDK_HOME", "CANGJIE_PATH"):
-        monkeypatch.delenv(var, raising=False)
-
-    try:
-        resolved = resolve_backend(backend="lspserver")
-    except FileNotFoundError:
-        pytest.skip("Official Cangjie LSPServer SDK not installed on this machine")
+    resolved = _resolve_real_lspserver_or_skip()
     assert resolved.sdk_root is not None
     cjc_ver = _detect_sdk_cjc_version(resolved.sdk_root)
 
@@ -3185,6 +3138,9 @@ def test_rename_lsp_crash_restarts_session_and_raises_actionable_error(
     assert "no edits were applied" in msg
     assert "restarted automatically" in msg
     assert "cjpm build" in msg
+    # WEN-34: crash copy must prompt checking the exact column before retrying
+    assert "double-check the exact position" in msg
+    assert "one column off" in msg
     assert "Broken pipe" not in msg
 
 
@@ -3628,3 +3584,98 @@ def test_request_rename_symbol_edit_rejects_illegal_name_before_any_request() ->
     for bad_name in ("Bad Name", "123abc", "", "class", "a-b"):
         with pytest.raises(SolidLSPException, match="Invalid rename target name"):
             ls.request_rename_symbol_edit("src/game/level.cj", 5, 13, bad_name)
+
+
+def test_references_out_of_range_position_raises_instead_of_silent_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WEN-34: refs past EOF / negative used to silently return []."""
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+
+    ls = _make_ls_for_crash_test(tmp_path)
+    sent: list[str] = []
+    monkeypatch.setattr(
+        SolidLanguageServer,
+        "request_references",
+        lambda *_a, **_kw: sent.append("refs") or [],
+    )
+    # geo.cj splits into 6 lines (trailing newline); line 3 is 33 UTF-16 units
+    for line, column in ((99999, 0), (3, 99999), (-1, 0), (0, -5)):
+        with pytest.raises(SolidLSPException) as exc_info:
+            ls.request_references("src/geo.cj", line, column)
+        msg = str(exc_info.value)
+        assert "out of range" in msg or "non-negative" in msg, msg
+        assert "src/geo.cj" in msg
+    assert sent == [], "out-of-range positions must not reach the language server"
+
+
+def test_missing_file_raises_actionable_error_not_bare_file_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WEN-34: nonexistent file used to raise bare FileNotFoundError."""
+    from solidlsp.ls import SolidLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+
+    ls = _make_ls_for_crash_test(tmp_path)
+    sent: list[str] = []
+    for name in ("request_references", "request_definition", "request_document_symbols", "request_rename_symbol_edit"):
+        monkeypatch.setattr(
+            SolidLanguageServer, name, lambda *_a, _n=name, **_kw: sent.append(_n) or []
+        )
+    calls = (
+        lambda: ls.request_references("src/nope.cj", 0, 0),
+        lambda: ls.request_definition("src/nope.cj", 0, 0),
+        lambda: ls.request_document_symbols("src/nope.cj"),
+        lambda: ls.request_rename_symbol_edit("src/nope.cj", 0, 0, "newName"),
+    )
+    for call in calls:
+        with pytest.raises(SolidLSPException) as exc_info:
+            call()
+        assert not isinstance(exc_info.value, FileNotFoundError)
+        msg = str(exc_info.value)
+        assert "file does not exist" in msg, msg
+        assert "src/nope.cj" in msg
+        assert "project root" in msg
+    assert sent == [], "missing-file requests must not reach the language server"
+
+
+def test_valid_position_still_reaches_language_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WEN-34 guard must not block in-range positions (incl. end-of-line)."""
+    from solidlsp.ls import SolidLanguageServer
+
+    ls = _make_ls_for_crash_test(tmp_path)
+    sentinel = [{"relativePath": "src/geo.cj"}]
+    monkeypatch.setattr(SolidLanguageServer, "request_references", lambda *_a, **_kw: sentinel)
+    ls._backend.augment_references = lambda _r, _l, _c, refs, base_refs_fn=None: refs  # type: ignore[method-assign]
+    assert ls.request_references("src/geo.cj", 3, 16) is sentinel
+    line3 = "    public func update(): Unit {}"
+    assert ls.request_references("src/geo.cj", 3, len(line3)) is sentinel
+
+
+def test_integration_skip_helper_keeps_cangjie_home_and_explains_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WEN-34: CANGJIE_HOME-only SDK must resolve; skip text must not mislead."""
+    from serena_cangjie import detect as detect_mod
+
+    sdk = tmp_path / "elsewhere" / "cangjie"
+    _make_fake_sdk(sdk, system=platform.system())
+    monkeypatch.setenv("CANGJIE_HOME", str(sdk))
+    monkeypatch.delenv("CANGJIE_SDK_HOME", raising=False)
+    monkeypatch.delenv("CANGJIE_PATH", raising=False)
+    resolved = _resolve_real_lspserver_or_skip()
+    assert resolved.source == "env:CANGJIE_HOME"
+    assert resolved.sdk_root == sdk
+
+    def _not_found(**_kw: object) -> object:
+        raise FileNotFoundError("No usable Cangjie language server was found.\nmore detail")
+
+    monkeypatch.setattr(detect_mod, "resolve_backend", _not_found)
+    with pytest.raises(pytest.skip.Exception) as exc_info:  # type: ignore[attr-defined]
+        _resolve_real_lspserver_or_skip()
+    msg = str(exc_info.value)
+    assert "CANGJIE_HOME" in msg
+    assert "not installed on this machine" not in msg

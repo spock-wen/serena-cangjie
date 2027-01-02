@@ -19,6 +19,7 @@ from solidlsp.ls_config import (
     LanguageServerConfig,
     LanguageServerRegistry,
 )
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeParams
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
@@ -147,7 +148,111 @@ class CangjieLanguageServer(SolidLanguageServer):
         finally:
             self._internal_restart_thread = prev_tid
 
-    def _call_with_crash_fallback(self, label: str, fn: Any, *, is_write: bool = False) -> Any:
+    def _open_buffer_text(self, relative_file_path: str) -> str | None:
+        """Return in-memory buffer contents for ``relative_file_path``, if open."""
+        buffers = getattr(self, "open_file_buffers", None)
+        if not isinstance(buffers, Mapping) or not buffers:
+            return None
+        from .project import path_to_file_uri
+
+        abs_path = Path(self.repository_root_path, relative_file_path)
+        candidate_uris = {
+            path_to_file_uri(abs_path),
+            path_to_file_uri(abs_path.resolve(strict=False)),
+        }
+        for uri, buf in buffers.items():
+            if uri in candidate_uris:
+                contents = getattr(buf, "contents", None)
+                if isinstance(contents, str):
+                    return contents
+        return None
+
+    def _ensure_request_file_exists(self, operation: str, relative_file_path: str) -> Path | None:
+        """Fail with an actionable error when the target file does not exist.
+
+        Returns the on-disk path, or None when the file only exists as an open
+        in-memory buffer. Upstream SolidLSP raises a bare FileNotFoundError
+        here, which reads like an adapter bug; unify on SolidLSPException
+        with the path that was looked for (WEN-34).
+        """
+        abs_path = Path(self.repository_root_path, relative_file_path)
+        if abs_path.is_file():
+            return abs_path
+        if self._open_buffer_text(relative_file_path) is not None:
+            return None
+        if abs_path.is_dir():
+            raise SolidLSPException(
+                f"{operation}: '{relative_file_path}' is a directory, not a file "
+                f"(looked for {abs_path}); pass the path of a .cj file relative to "
+                f"the project root ({self.repository_root_path}). No request was sent."
+            )
+        raise SolidLSPException(
+            f"{operation}: file does not exist: '{relative_file_path}' "
+            f"(looked for {abs_path}). Check the path is correct, relative to the "
+            f"project root ({self.repository_root_path}), and that the file has "
+            "been saved to disk. No request was sent."
+        )
+
+    def _validate_request_position(
+        self, operation: str, relative_file_path: str, line: int, column: int
+    ) -> None:
+        """Reject missing files and out-of-range positions before sending a request.
+
+        Upstream silently returns no results for a line/column past the end of
+        the file (or negative), which is indistinguishable from "symbol has no
+        references" and sends callers debugging the wrong thing (WEN-34).
+        Positions are 0-based; column counts UTF-16 code units (LSP standard).
+        A column exactly at end-of-line is in range.
+        """
+        if (
+            not isinstance(line, int)
+            or isinstance(line, bool)
+            or not isinstance(column, int)
+            or isinstance(column, bool)
+            or line < 0
+            or column < 0
+        ):
+            raise SolidLSPException(
+                f"Invalid position for {operation}: {relative_file_path}:{line}:{column} -- "
+                "line and column must be non-negative integers (0-based line, column in "
+                "UTF-16 code units). No request was sent."
+            )
+        abs_path = self._ensure_request_file_exists(operation, relative_file_path)
+        if abs_path is not None:
+            try:
+                text = abs_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise SolidLSPException(
+                    f"{operation}: cannot read '{relative_file_path}' ({abs_path}): {exc}. "
+                    "Check the file is readable, then retry. No request was sent.",
+                    cause=exc,
+                ) from exc
+        else:
+            text = self._open_buffer_text(relative_file_path) or ""
+        lines = text.split("\n")
+        if line >= len(lines):
+            raise SolidLSPException(
+                f"Invalid position for {operation}: {relative_file_path}:{line + 1}:{column} "
+                f"is out of range -- the file has {len(lines)} line(s), so the 0-based line "
+                f"must be 0..{len(lines) - 1}. Check the line/column against the current "
+                "file contents (the file may have changed since the position was computed); "
+                "no request was sent, instead of silently returning no results."
+            )
+        line_text = lines[line][:-1] if lines[line].endswith("\r") else lines[line]
+        line_u16_len = len(line_text.encode("utf-16-le")) // 2
+        if column > line_u16_len:
+            raise SolidLSPException(
+                f"Invalid position for {operation}: {relative_file_path}:{line + 1}:{column} "
+                f"is out of range -- line {line + 1} is {line_u16_len} UTF-16 code unit(s) "
+                f"long, so the column must be 0..{line_u16_len}. Check the line/column "
+                "against the current file contents (the file may have changed since the "
+                "position was computed); no request was sent, instead of silently "
+                "returning no results."
+            )
+
+    def _call_with_crash_fallback(
+        self, label: str, fn: Any, *, is_write: bool = False, has_position: bool = False
+    ) -> Any:
         """Run ``fn``; on LS termination restart the session and raise an actionable error.
 
         Upstream LSPServer can crash on a single rename (e.g. macro-heavy files);
@@ -188,17 +293,31 @@ class CangjieLanguageServer(SolidLanguageServer):
                     f"Automatic restart failed ({restart_error}); restart the LS session manually "
                     "before further requests."
                 )
+            # A position one column off (e.g. on the space before the symbol)
+            # crashes upstream LSPServer on files with unresolved types, and
+            # each retry costs a full re-index -- say so before they retry
+            # the same wrong column (WEN-34).
+            position_hint = (
+                "Before retrying, double-check the exact position: it must land on the "
+                "symbol name itself (0-based line, column in UTF-16 code units) -- a "
+                "position one column off, such as the space just before the symbol, is "
+                "known to crash the upstream server on files with unresolved types. "
+                if has_position
+                else ""
+            )
             if is_write:
                 outcome = "no edits were applied."
                 tail = (
-                    "This is an upstream language server limitation (often macro packages or types "
+                    position_hint
+                    + "This is an upstream language server limitation (often macro packages or types "
                     "the server cannot load); run 'cjpm build' to check the project, and rename "
                     "manually verifying on-disk occurrence counts instead of grep batch-replacing."
                 )
             else:
                 outcome = "the request failed before completing."
                 tail = (
-                    "This is an upstream language server limitation (often macro packages or types "
+                    position_hint
+                    + "This is an upstream language server limitation (often macro packages or types "
                     "the server cannot load); run 'cjpm build' to check the project and retry."
                 )
             wrapped = SolidLSPException(
@@ -237,6 +356,9 @@ class CangjieLanguageServer(SolidLanguageServer):
         relative_file_path: str,
         file_buffer: LSPFileBuffer | None = None,
     ) -> DocumentSymbols:
+        if file_buffer is None:
+            self._ensure_request_file_exists("document symbols", relative_file_path)
+
         def _once() -> DocumentSymbols:
             if self._backend.kind == "lspserver" and file_buffer is None:
                 self._backend.sync_file_system_changes()  # type: ignore[union-attr]
@@ -248,17 +370,21 @@ class CangjieLanguageServer(SolidLanguageServer):
 
     @override
     def request_definition(self, relative_file_path: str, line: int, column: int) -> list[Any]:
+        self._validate_request_position("definition", relative_file_path, line, column)
+
         def _once() -> list[Any]:
             if self._backend.kind == "lspserver":
                 self._backend.sync_file_system_changes()  # type: ignore[union-attr]
             return super(CangjieLanguageServer, self).request_definition(relative_file_path, line, column)
 
         return self._call_with_crash_fallback(
-            f"definition at {relative_file_path}:{line + 1}:{column}", _once
+            f"definition at {relative_file_path}:{line + 1}:{column}", _once, has_position=True
         )
 
     @override
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[Any]:
+        self._validate_request_position("references", relative_file_path, line, column)
+
         def _once() -> list[Any]:
             if self._backend.kind == "lspserver":
                 self._backend.sync_file_system_changes()  # type: ignore[union-attr]
@@ -271,7 +397,7 @@ class CangjieLanguageServer(SolidLanguageServer):
             return refs
 
         return self._call_with_crash_fallback(
-            f"references at {relative_file_path}:{line + 1}:{column}", _once
+            f"references at {relative_file_path}:{line + 1}:{column}", _once, has_position=True
         )
 
     @override
@@ -291,6 +417,7 @@ class CangjieLanguageServer(SolidLanguageServer):
         # Reject illegal target names before touching the LS: upstream returns
         # full edits for names like "Bad Name"/""/"class" (WEN-33).
         validate_rename_new_name(new_name)
+        self._validate_request_position("rename", relative_file_path, line, column)
 
         def _once() -> Any:
             if self._backend.kind == "lspserver":
@@ -329,6 +456,7 @@ class CangjieLanguageServer(SolidLanguageServer):
             f"rename at {relative_file_path}:{line + 1}:{column} -> '{new_name}'",
             _once,
             is_write=True,
+            has_position=True,
         )
         return ensure_non_empty_rename_edit(
             edit,
